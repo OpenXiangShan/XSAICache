@@ -43,17 +43,19 @@ class SinkA(implicit p: Parameters) extends L2Module {
   val (a_first, a_last, _, a_beat) = edgeIn.count(io.a)
   val a_putFull = io.a.bits.opcode === PutFullData
   val a_putPartial = io.a.bits.opcode === PutPartialData
+  val a_put = a_putFull || a_putPartial
+  assert(!(io.a.valid && a_putPartial) || chiOpt.isDefined.B,
+    "PutPartial merge is supported only by the CHI MSHR implementation")
   val a_matrixKey = io.a.bits.user.lift(MatrixKey).getOrElse(0.U)
   val putDataFirstValid = RegInit(false.B)
 
-  assert(!(io.a.valid && a_putPartial),
-    "Matrix PutPartialData is unsupported; TODO: implement partial-line Matrix Put")
-  assert(!(io.a.valid && a_putFull && io.a.bits.size =/= offsetBits.U),
-    "Matrix PutFullData only supports full-line writes; TODO: support sub-line PutFullData")
+  assert(!(io.a.valid && a_put && (io.a.bits.size =/= offsetBits.U ||
+    io.a.bits.address(offsetBits-1, 0).orR)),
+    "Matrix Put requires aligned, full-line-sized TL transactions")
   assert(!(io.a.valid && a_putFull && io.a.bits.mask =/= Fill(beatBytes, 1.U(1.W))),
     "Matrix PutFullData only supports full-beat masks; TODO: support masked PutFullData")
-  assert(!(io.a.valid && a_putFull && a_matrixKey =/= "b01".U),
-    "Matrix PutFullData must carry Matrix Flag 2'b01")
+  assert(!(io.a.valid && a_put && a_matrixKey =/= "b01".U),
+    "Matrix Put must carry Matrix Flag 2'b01")
 
   // flush L2 all control defines
   val set = Option.when(cacheParams.enableL2Flush)(RegInit(0.U(setBits.W))) 
@@ -113,6 +115,7 @@ class SinkA(implicit p: Parameters) extends L2Module {
     task.mergeA := false.B
     task.aMergeTask := 0.U.asTypeOf(new MergeTaskBundle)
     task.cmoAll := cmoAllTaskValid
+    task.putPartial := !cmoAllTaskValid && task.opcode === PutPartialData
     task
   }
   def fromPrefetchReqtoTaskBundle(req: PrefetchReq): TaskBundle = {
@@ -159,8 +162,8 @@ class SinkA(implicit p: Parameters) extends L2Module {
   }
   if (prefetchOpt.nonEmpty) {
     val aTask = fromTLAtoTaskBundle(io.a.bits)
-    aTask.bufIdx := Mux(a_putFull, io.pBufState.entryIdx, 0.U(bufIdxBits.W))
-    val aTaskValid = io.a.valid && !cmoAllBlocksA && (!a_putFull || a_last)
+    aTask.bufIdx := Mux(a_put, io.pBufState.entryIdx, 0.U(bufIdxBits.W))
+    val aTaskValid = io.a.valid && !cmoAllBlocksA && (!a_put || a_last && io.putBufWrite.ready)
     val prefetchCanIssue = !io.a.valid && !putDataFirstValid && !cmoAllTaskValid
     val prefetchTaskValid = io.prefetchReq.get.valid && prefetchCanIssue
     io.task.valid := aTaskValid || prefetchTaskValid || cmoAllTaskValid
@@ -172,32 +175,33 @@ class SinkA(implicit p: Parameters) extends L2Module {
     io.prefetchReq.get.ready := io.task.ready && prefetchCanIssue
   } else {
     val aTask = fromTLAtoTaskBundle(io.a.bits)
-    aTask.bufIdx := Mux(a_putFull, io.pBufState.entryIdx, 0.U(bufIdxBits.W))
-    io.task.valid := io.a.valid && !cmoAllBlocksA && (!a_putFull || a_last) || cmoAllTaskValid
+    aTask.bufIdx := Mux(a_put, io.pBufState.entryIdx, 0.U(bufIdxBits.W))
+    io.task.valid := io.a.valid && !cmoAllBlocksA && (!a_put || a_last && io.putBufWrite.ready) || cmoAllTaskValid
     io.task.bits := aTask
   }
 
   io.a.ready := !cmoAllBlocksA &&
     Mux(
-      a_putFull,
+      a_put,
       Mux(
         a_last,
-        io.task.ready,
+        io.task.ready && io.putBufWrite.ready,
         io.putBufWrite.ready
       ),
       io.task.ready
     )
 
-  io.putBufWrite.valid := io.a.fire && a_putFull
+  io.putBufWrite.valid := io.a.fire && a_put
   io.putBufWrite.bits.data := io.a.bits.data
+  io.putBufWrite.bits.mask := io.a.bits.mask
   io.putBufWrite.bits.beat := a_beat
   io.putBufWrite.bits.first := a_first
   io.putBufWrite.bits.last := a_last
 
-  when (io.a.fire && a_putFull && a_first && !a_last) {
+  when (io.a.fire && a_put && a_first && !a_last) {
     putDataFirstValid := true.B
   }
-  when (io.a.fire && a_putFull && a_last) {
+  when (io.a.fire && a_put && a_last) {
     putDataFirstValid := false.B
   }
 

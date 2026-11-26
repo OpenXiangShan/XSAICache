@@ -40,6 +40,12 @@ class MSHRCtl(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes
     /* interact with mainpipe */
     val fromMainPipe = new Bundle() {
       val mshr_alloc_s3 = Flipped(ValidIO(new MSHRRequest()))
+      val partialReadDone = Flipped(ValidIO(new Bundle {
+        val id = UInt(mshrBits.W)
+        val denied = Bool()
+        val corrupt = Bool()
+      }))
+      val partialWriteDone = Flipped(ValidIO(UInt(mshrBits.W)))
     }
     val toMainPipe = new Bundle() {
       val mshr_alloc_ptr = Output(UInt(mshrBits.W))
@@ -132,6 +138,12 @@ class MSHRCtl(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes
   mshrs.zipWithIndex.foreach {
     case (m, i) =>
       m.io.id := i.U
+      m.io.partialReadDone := io.fromMainPipe.partialReadDone.valid &&
+        io.fromMainPipe.partialReadDone.bits.id === i.U
+      m.io.partialReadDenied := io.fromMainPipe.partialReadDone.bits.denied
+      m.io.partialReadCorrupt := io.fromMainPipe.partialReadDone.bits.corrupt
+      m.io.partialWriteDone := io.fromMainPipe.partialWriteDone.valid &&
+        io.fromMainPipe.partialWriteDone.bits === i.U
       m.io.alloc.valid := selectedMSHROH(i) && io.fromMainPipe.mshr_alloc_s3.valid
       m.io.alloc.bits := io.fromMainPipe.mshr_alloc_s3.bits
       m.io.alloc.bits.task.isKeyword.foreach(_:= io.fromMainPipe.mshr_alloc_s3.bits.task.isKeyword.getOrElse(false.B))
