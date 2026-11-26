@@ -74,6 +74,35 @@ object TestSplittedSRAM extends App with ChiselSim {
       println(s"passed $i")
     }
   }
+
+  simulate(new SplittedSRAM(UInt(dataw.W), set = 16, way = 2, setSplit = 2, waySplit = 2,
+    shouldReset = true, singlePort = true, readMCP2 = false)) { s =>
+    s.io.w.req.valid.poke(false.B)
+    s.io.r.req.valid.poke(false.B)
+    s.clock.step(20)
+    val expected = Array.fill(2)(0)
+    s.io.w.req.bits.setIdx.poke(0.U)
+    s.io.r.req.bits.setIdx.poke(0.U)
+
+    for ((mask, sample) <- Seq(1, 2, 0, 1, 3, 2, 0).zipWithIndex) {
+      val data = Seq(0x1200 + sample, 0xab00 + sample)
+      s.io.w.req.bits.waymask.get.poke(mask.U)
+      data.zipWithIndex.foreach { case (value, way) => s.io.w.req.bits.data(way).poke(value.U) }
+      s.io.w.req.valid.poke(true.B)
+      s.io.r.req.valid.poke(true.B)
+      s.io.w.req.ready.expect(true.B)
+      s.io.r.req.ready.expect(false.B)
+      s.clock.step()
+
+      for (way <- expected.indices if (mask & (1 << way)) != 0) expected(way) = data(way)
+      s.io.w.req.valid.poke(false.B)
+      s.io.r.req.ready.expect(true.B)
+      s.clock.step()
+      expected.zipWithIndex.foreach { case (value, way) => s.io.r.resp.data(way).expect(value.U) }
+      s.io.r.req.valid.poke(false.B)
+      s.clock.step()
+    }
+  }
 }
 
 /*
