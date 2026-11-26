@@ -54,20 +54,22 @@ class SplittedSRAM[T <: Data]
     ))
   )))
 
+  // Preserve the outer single-port contract even when only some splits write.
+  val readAllowed = if (singlePort) !io.w.req.valid else true.B
   for (i <- 0 until setSplit) {
     val ren = i.U === r_bankSel
     val wen = i.U === w_bankSel
 
     for (j <- 0 until waySplit) {
       val waymask = if (way > 1) io.w.req.bits.waymask.get(innerWays * (j+1) - 1, innerWays * j) else 1.U
-      // if waymask-part is 0.U, we need not set array(i)(j)(_).io.w.req
-      // TODO: consider whether to add this, which may lower power consumption, but will add burden to timing
-      // val needWrite = waymask.orR
+      // A one-way inner SRAM has no waymask port. Gate its request explicitly
+      // so splitting a masked multi-way write cannot overwrite every split.
+      val needWrite = waymask.orR
 
       for (k <- 0 until dataSplit) {
-        array(i)(j)(k).io.r.req.valid := io.r.req.valid && ren
+        array(i)(j)(k).io.r.req.valid := io.r.req.valid && ren && readAllowed
         array(i)(j)(k).io.r.req.bits.apply(r_setIdx)
-        array(i)(j)(k).io.w.req.valid := io.w.req.valid && wen // && needWrite
+        array(i)(j)(k).io.w.req.valid := io.w.req.valid && wen && needWrite
         array(i)(j)(k).io.w.req.bits.apply(
           VecInit(io.w.req.bits.data.slice(innerWays * j, innerWays * (j+1)).map(_.asUInt(innerWidth * (k+1) - 1, innerWidth * k))),
           w_setIdx, waymask
@@ -88,7 +90,7 @@ class SplittedSRAM[T <: Data]
   // TODO: we should consider the readys of all sram to be accessed, and orR them
   // but since waySplitted and dataSplitted smaller srams should have the same behavior
   // we just use one of them for ready, for better timing
-  io.r.req.ready := VecInit((0 until setSplit).map(i => array(i).head.head.io.r.req.ready))(r_bankSel)
+  io.r.req.ready := VecInit((0 until setSplit).map(i => array(i).head.head.io.r.req.ready))(r_bankSel) && readAllowed
   io.w.req.ready := VecInit((0 until setSplit).map(i => array(i).head.head.io.w.req.ready))(w_bankSel)
 
 

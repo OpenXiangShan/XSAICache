@@ -140,7 +140,7 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   mainPipe.io.fromMSHRCtl <> mshrCtl.io.toMainPipe
   mainPipe.io.refillBufResp_s3 := refillBuf.io.resp.data
   mainPipe.io.releaseBufResp_s3 := releaseBuf.io.resp.data
-  mainPipe.io.putBufResp_s3 := putBuf.io.resp.data
+  mainPipe.io.putBufResp_s3 := putBuf.io.resp
   mainPipe.io.toDS.rdata_s5 := dataStorage.io.rdata
   mainPipe.io.toDS.error_s5 := dataStorage.io.error
   // mainPipe.io.grantBufferHint := grantBuf.io.l1Hint
@@ -192,6 +192,7 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   sinkA.io.pBufState := putBuf.io.state
   putBuf.io.w <> sinkA.io.putBufWrite
   putBuf.io.r := reqArb.io.putBufRead_s2
+  putBuf.io.release := mainPipe.io.partialPutRelease
 
   io.prefetch.foreach { p =>
     p.train <> mainPipe.io.prefetchTrain.get

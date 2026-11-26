@@ -11,6 +11,7 @@ class PutBufState(implicit p: Parameters) extends L2Bundle {
 
 class PutBufWrite(implicit p: Parameters) extends L2Bundle {
   val data  = UInt((beatBytes * 8).W)
+  val mask  = UInt(beatBytes.W)
   val beat  = UInt(beatBits.W)
   val first = Bool()
   val last  = Bool()
@@ -18,16 +19,21 @@ class PutBufWrite(implicit p: Parameters) extends L2Bundle {
 
 class PutBufRead(implicit p: Parameters) extends L2Bundle {
   val id = UInt(bufIdxBits.W)
+  val consume = Bool()
 }
 
 class PutBufResp(implicit p: Parameters) extends L2Bundle {
   val data = new DSBlock
+  val mask = UInt(blockBytes.W)
 }
 
 class PutBuffer(implicit p: Parameters) extends L2Module {
   val io = IO(new Bundle {
     val w = Flipped(DecoupledIO(new PutBufWrite))
     val r = Flipped(ValidIO(new PutBufRead))
+    // Partial writes may peek through replacement retries. Only a committed
+    // merge (or a denied terminal response) releases their original payload.
+    val release = Flipped(ValidIO(UInt(bufIdxBits.W)))
 
     val state = Output(new PutBufState)
 
@@ -43,6 +49,7 @@ class PutBuffer(implicit p: Parameters) extends L2Module {
   )
 
   private val valids = VecInit(buffer.map(_.valid))
+  private val masks = Reg(Vec(bufBlocks, Vec(beatSize, UInt(beatBytes.W))))
   private val full = valids.asUInt.andR
   private val freeMask = ~valids.asUInt
 
@@ -58,6 +65,7 @@ class PutBuffer(implicit p: Parameters) extends L2Module {
 
     when (wen) {
       entry.bits(io.w.bits.beat) := io.w.bits.data
+      masks(i)(io.w.bits.beat) := io.w.bits.mask
 
       when (io.w.bits.last) {
         entry.valid := true.B
@@ -69,15 +77,24 @@ class PutBuffer(implicit p: Parameters) extends L2Module {
     sel_r := sel_nxt
   }
 
-  when (io.r.valid) {
+  when (io.r.valid && io.r.bits.consume) {
     buffer(io.r.bits.id).valid := false.B
+  }
+  when (io.release.valid) {
+    assert(buffer(io.release.bits).valid, "PutBuffer release without owner")
+    buffer(io.release.bits).valid := false.B
+  }
+  when (io.r.valid) {
+    assert(buffer(io.r.bits.id).valid, "PutBuffer read without owner")
   }
 
   private val rdata = RegEnable(buffer(io.r.bits.id).bits.asUInt, io.r.valid)
+  private val rmask = RegEnable(masks(io.r.bits.id).asUInt, io.r.valid)
 
   io.state.entryIdx := sel_r
   io.w.ready := !full
   io.resp.data.data := rdata
+  io.resp.mask := rmask
 
   dontTouch(freeMask)
   dontTouch(full)
