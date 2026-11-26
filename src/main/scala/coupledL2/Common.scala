@@ -173,6 +173,10 @@ class TaskBundle(implicit p: Parameters) extends L2Bundle
   val allowRetry = chiOpt.map(_ => Bool())
   val memAttr = chiOpt.map(_ => new MemAttr)
   val traceTag = chiOpt.map(_ => Bool())
+  // Original PutPartial, or its MSHR-owned AccessAck/merge task.
+  val putPartial = Bool()
+
+  def partialRepl: Bool = fromA && mshrTask && putPartial && replTask
 
   def toCHIREQBundle(): CHIREQ = {
     val req = WireInit(0.U.asTypeOf(new CHIREQ()))
@@ -288,6 +292,7 @@ class MSHRInfo(implicit p: Parameters) extends L2Bundle with HasTLChannelBits {
   // We need this field to suppress resp data in TL-RefillUnit or in CHI-RXDAT when future PutPartialData is supported.
   // Currently consumed only by the TL-to-TL RefillUnit to suppress Put-triggered refill data.
   val isPut = Bool()
+  val isPartialPut = Bool()
 
   // whether the mshr_task already in mainpipe
   val param = UInt(3.W)

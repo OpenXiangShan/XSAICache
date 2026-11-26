@@ -35,10 +35,14 @@ class SteerS2ToS3 extends Bundle {
   val releaseBufRead = Bool()
   val putBufRead     = Bool()
   val sinkCDataRead  = Bool()
+  val partialMerge  = Bool()
 
   def assertOH: Unit = {
     val issuedVec = Seq(refillBufRead || releaseBufRead, putBufRead, sinkCDataRead)
-    assert(PopCount(VecInit(issuedVec)) <= 1.U, "Multiple data source read req issued in the same cycle!")
+    assert(Mux(partialMerge,
+      putBufRead && (refillBufRead ^ releaseBufRead) && !sinkCDataRead,
+      PopCount(VecInit(issuedVec)) <= 1.U),
+      "Only an owned partial merge may read both original and replacement bytes")
   }
 }
 
@@ -189,7 +193,8 @@ class RequestArb(implicit p: Parameters) extends L2Module
   s1_cango  := task_s1.valid && !mshr_replRead_stall
   s1_fire   := s1_cango && s2_ready
 
-  io.mshrHintQInfo.valid := mshr_task_s1.valid && !mshr_replRead_stall && s2_ready
+  io.mshrHintQInfo.valid := mshr_task_s1.valid && !mshr_replRead_stall && s2_ready &&
+    !mshr_task_s1.bits.partialRepl
   io.mshrHintQInfo.bits := mshr_task_s1.bits
   io.sinkCHintQInfo.valid := io.sinkC.fire
   io.sinkCHintQInfo.bits := io.sinkC.bits
@@ -285,8 +290,12 @@ class RequestArb(implicit p: Parameters) extends L2Module
   )
 
   /* putBuffer read request generation */
-  io.putBufRead_s2.valid := task_s2.valid && task_s2.bits.fromA && !task_s2.bits.mshrTask && task_s2.bits.opcode === PutFullData
+  val partialMerge_s2 = task_s2.bits.mshrTask && task_s2.bits.fromA &&
+    task_s2.bits.opcode === AccessAck && task_s2.bits.putPartial
+  io.putBufRead_s2.valid := task_s2.valid && task_s2.bits.fromA &&
+    (!task_s2.bits.mshrTask && task_s2.bits.opcode === PutFullData || partialMerge_s2)
   io.putBufRead_s2.bits.id := task_s2.bits.bufIdx
+  io.putBufRead_s2.bits.consume := !partialMerge_s2
 
   /* s2 steer signals to s3 */
   private val steer_s2 = RegInit(0.U.asTypeOf(io.steerToPipe_s2))
@@ -294,6 +303,7 @@ class RequestArb(implicit p: Parameters) extends L2Module
   steer_s2.releaseBufRead := io.releaseBufRead_s2.valid
   steer_s2.putBufRead := io.putBufRead_s2.valid
   steer_s2.sinkCDataRead := false.B
+  steer_s2.partialMerge := task_s2.valid && partialMerge_s2
 
   io.steerToPipe_s2 := steer_s2
 

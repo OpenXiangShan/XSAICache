@@ -62,6 +62,10 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     val aMergeTask = Flipped(ValidIO(new TaskBundle))
     val replResp = Flipped(ValidIO(new ReplacerResult))
     val pCrd = new PCrdQueryBundle
+    val partialReadDone = Input(Bool())
+    val partialReadDenied = Input(Bool())
+    val partialReadCorrupt = Input(Bool())
+    val partialWriteDone = Input(Bool())
   })
 
   require (chiOpt.isDefined)
@@ -75,6 +79,8 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   val beatCnt = RegInit(0.U(log2Ceil(beatSize).W))
 
   val req_valid = RegInit(false.B)
+  val partialReadReady = RegInit(true.B)
+  val partialCommitted = RegInit(true.B)
   val req       = RegInit(0.U.asTypeOf(new TaskBundle()))
   val dirResult = RegInit(0.U.asTypeOf(new DirResult()))
   val meta      = dirResult.meta
@@ -150,6 +156,13 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     denied := false.B
     corrupt := false.B
     cbWrDataTraceTag := false.B
+    val allocPartial = io.alloc.bits.task.fromA &&
+      io.alloc.bits.task.opcode === PutPartialData
+    assert(io.alloc.bits.task.putPartial === allocPartial,
+      "partial marker must describe the final allocated opcode")
+    partialReadReady := !(allocPartial &&
+      io.alloc.bits.dirResult.hit && io.alloc.bits.state.s_acquire)
+    partialCommitted := !allocPartial
 
     retryTimes := 0.U
     backoffTimer := 0.U
@@ -165,10 +178,12 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   val req_acquirePerm = req.opcode === AcquirePerm
   val req_get = req.opcode === Get
   val req_putfull = req.fromA && req.opcode === PutFullData
+  val req_putpartial = req.fromA && req.opcode === PutPartialData
+  val req_put = req_putfull || req_putpartial
+  val partialFailure = req_putpartial && (denied || corrupt)
   val req_prefetch = req.opcode === Hint
 
-  // PutFull misses also replace a victim whose state must track nested snoops/releases.
-  val req_mayRepl = req_acquire || req_get || req_prefetch || req_putfull
+  val req_mayRepl = req_acquire || req_get || req_prefetch || req_put
 
   val req_chiOpcode = req.chiOpcode.get
 
@@ -283,8 +298,10 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   val mp_release_valid = release_valid1
   val mp_cbwrdata_valid = !state.s_cbwrdata.getOrElse(true.B) && state.w_releaseack
   val mp_probeack_valid = !state.s_probeack && state.w_pprobeacklast
+  val partialCanGrant = !req_putpartial || partialReadReady &&
+    (!state.w_replResp || state.s_release && state.w_releaseack && state.s_cbwrdata.get)
   val pending_grant_valid = (!state.s_refill || (!state.s_cmoresp && state.w_releaseack && state.s_cbwrdata.get)) &&
-    state.w_grantlast && state.w_grant && state.w_rprobeacklast
+    state.w_grantlast && state.w_grant && state.w_rprobeacklast && partialCanGrant
   val mp_grant_valid = pending_grant_valid && (retryTimes < backoffThreshold.U || backoffTimer === backoffCycles.U)
   val mp_dct_valid = !state.s_dct.getOrElse(true.B) && state.s_probeack
   val mp_cmometaw_valid = !state.s_cmometaw
@@ -489,7 +506,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     mp_release.tagWen := false.B
     // write refillData to DS on refill, write releaseData to DS on CMO
     // When refillBuf has no valid data, it should be avoided to write data of RefillBuf to DS which is MCP2
-    mp_release.dsWen := !req_acquirePerm
+    mp_release.dsWen := !req_acquirePerm && !req_putpartial
     mp_release.replTask := true.B
     mp_release.cmoTask := cmo_cbo
     mp_release.wayMask := 0.U(cacheParams.ways.W)
@@ -740,7 +757,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     mp_grant.isKeyword.foreach(_ := req.isKeyword.getOrElse(false.B))
     mp_grant.opcode := odOpGen(req.opcode)
     mp_grant.param := Mux(
-      req_putfull || req_get || req_prefetch,
+      req_put || req_get || req_prefetch,
       0.U, // Get, Prefetch -> AccessAckData, Put -> AccessAck
       MuxLookup( // Acquire -> Grant
         req.param,
@@ -753,10 +770,11 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       )
     )
     mp_grant.size := 0.U(msgSizeBits.W)
-    mp_grant.bufIdx := 0.U(bufIdxBits.W)
+    mp_grant.bufIdx := Mux(req_putpartial, req.bufIdx, 0.U(bufIdxBits.W))
+    mp_grant.putPartial := req_putpartial
     mp_grant.needProbeAckData := false.B
-    mp_grant.denied := denied
-    mp_grant.corrupt := corrupt
+    mp_grant.denied := denied || partialFailure
+    mp_grant.corrupt := corrupt && !req_putpartial
     mp_grant.mshrTask := true.B
     mp_grant.mshrId := io.id
     mp_grant.way := dirResult.way
@@ -769,7 +787,8 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     // Exception case when multi-core: if aliasTask is AcquireBlock NtoT and self_state is Branch, 
     // and there is a nested Probe toN from L3 (means the data Granted from L3 in the future may be a new data),
     // useProbeData will be set false to use data in RefillBuffer
-    mp_grant.useProbeData := !req_putfull && ((dirResult.hit && req_get) ||
+    mp_grant.useProbeData := req_putpartial && dirResult.hit && !gotGrantData ||
+      !req_put && ((dirResult.hit && req_get) ||
       (req.aliasTask.getOrElse(false.B) && 
         !(dirResult.meta.state === BRANCH && req_needT) 
       ))
@@ -777,9 +796,9 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     mp_grant.dirty := false.B
 
     mp_grant.meta := MetaEntry(
-      dirty = req_putfull || gotDirty || dirResult.hit && meta.dirty,
+      dirty = req_put || gotDirty || dirResult.hit && meta.dirty,
       state = Mux(
-        req_putfull,
+        req_put,
         TIP,
         Mux(
           req_get,
@@ -796,7 +815,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
         )
       ),
       clients = Mux(
-        req_putfull,
+        req_put,
         0.U(clientBits.W),
         Mux(
           req_prefetch,
@@ -807,14 +826,15 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       alias = Some(aliasFinal),
       prefetch = req_prefetch || dirResult.hit && meta_pft,
       pfsrc = PfSource.fromMemReqSource(req.reqSource),
-      accessed = req_putfull || req_acquire || req_get
+      accessed = req_put || req_acquire || req_get
     )
-    mp_grant.metaWen := !cmo_cbo && !denied
-    mp_grant.tagWen := !cmo_cbo && !dirResult.hit && !denied
-    mp_grant.dsWen := (req_putfull || gotGrantData || probeDirty && (req_get || req.aliasTask.getOrElse(false.B))) && !denied
+    mp_grant.metaWen := !cmo_cbo && !denied && !partialFailure
+    mp_grant.tagWen := !cmo_cbo && !dirResult.hit && !denied && !partialFailure
+    mp_grant.dsWen := (req_put || gotGrantData || probeDirty && (req_get || req.aliasTask.getOrElse(false.B))) &&
+      !denied && !partialFailure
     mp_grant.fromL2pft.foreach(_ := req.fromL2pft.get)
     mp_grant.needHint.foreach(_ := false.B)
-    mp_grant.replTask := !dirResult.hit && !state.w_replResp && !denied
+    mp_grant.replTask := !dirResult.hit && !state.w_replResp && !denied && !partialFailure
     mp_grant.cmoTask := cmo_cbo
     mp_grant.wayMask := 0.U(cacheParams.ways.W)
     mp_grant.mshrRetry := !state.s_retry
@@ -1073,6 +1093,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     when (mp_grant_valid) {
       state.s_refill := true.B
       state.s_retry := true.B
+      when (partialFailure) { state.w_replResp := true.B }
       when (mp_grant.opcode === CBOAck) {
         state.s_cmoresp := true.B
       }
@@ -1302,6 +1323,9 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     // 3. differet way, we need to update meta and release that way
     // if meta has client, rprobe client
     when (replResp.meta.state =/= INVALID) {
+      // The first partial task only selected/read the victim. Release it
+      // normally, then return to MainPipe for the actual merged write/ACK.
+      when (req_putpartial) { state.s_refill := false.B }
       // set release flags
       state.s_release := false.B
       state.w_releaseack := false.B
@@ -1328,7 +1352,18 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     state.s_cmometaw
   val no_wait = state.w_rprobeacklast && state.w_pprobeacklast && state.w_grantlast && state.w_grant &&
     state.w_releaseack && state.w_replResp
-  val will_free = no_schedule && no_wait
+  when (io.partialReadDone) {
+    assert(req_valid && req_putpartial && !partialReadReady)
+    partialReadReady := true.B
+    denied := denied || io.partialReadDenied || io.partialReadCorrupt
+    corrupt := corrupt || io.partialReadCorrupt
+  }
+  when (io.partialWriteDone) {
+    assert(req_valid && req_putpartial && !partialCommitted,
+      "partial write commit without a live owner")
+    partialCommitted := true.B
+  }
+  val will_free = no_schedule && no_wait && partialCommitted
   when (will_free && req_valid) {
     req_valid := false.B
     timer := 0.U
@@ -1373,7 +1408,8 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   io.msInfo.bits.willFree := will_free
   io.msInfo.bits.isAcqOrPrefetch := req_acquire || req_prefetch
   io.msInfo.bits.isPrefetch := req_prefetch
-  io.msInfo.bits.isPut := req_putfull
+  io.msInfo.bits.isPut := req_put
+  io.msInfo.bits.isPartialPut := req_putpartial
   io.msInfo.bits.param := req.param
   io.msInfo.bits.mergeA := mergeA
   io.msInfo.bits.w_grantfirst := state.w_grantfirst

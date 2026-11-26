@@ -69,6 +69,12 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     /* send task to MSHRCtl at stage 3 */
     val toMSHRCtl = new Bundle() {
       val mshr_alloc_s3 = ValidIO(new MSHRRequest())
+      val partialReadDone = ValidIO(new Bundle {
+        val id = UInt(mshrBits.W)
+        val denied = Bool()
+        val corrupt = Bool()
+      })
+      val partialWriteDone = ValidIO(UInt(mshrBits.W))
     }
 
     val fromMSHRCtl = new Bundle() {
@@ -81,7 +87,8 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     /* get ReleaseBuffer, RefillBuffer, and PutBuffer read result */
     val refillBufResp_s3 = Input(new DSBlock)
     val releaseBufResp_s3 = Input(new DSBlock)
-    val putBufResp_s3 = Input(new DSBlock)
+    val putBufResp_s3 = Input(new PutBufResp)
+    val partialPutRelease = ValidIO(UInt(bufIdxBits.W))
 
     /* read or write data storage */
     val toDS = new Bundle() {
@@ -180,6 +187,8 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   val req_prefetch_s3           = sinkA_req_s3 && req_s3.opcode === Hint
   val req_get_s3                = sinkA_req_s3 && req_s3.opcode === Get
   val req_putfull_s3            = sinkA_req_s3 && req_s3.opcode === PutFullData
+  val req_putpartial_s3         = sinkA_req_s3 && req_s3.opcode === PutPartialData
+  val req_put_s3                = req_putfull_s3 || req_putpartial_s3
   val req_cbo_clean_s3          = sinkA_req_s3 && req_s3.opcode === CBOClean
   val req_cbo_flush_s3          = sinkA_req_s3 && req_s3.opcode === CBOFlush && !cmoHitInvalid
   val req_cbo_inval_s3          = sinkA_req_s3 && req_s3.opcode === CBOInval
@@ -248,7 +257,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   /* ======== Interact with MSHR ======== */
   // *NOTICE: A Channel requests should be blocked by RequestBuffer when MSHR nestable,
   //          'nestable_*' must not be used here.
-  val acquire_on_miss_s3 = req_acquire_s3 || req_prefetch_s3 || req_get_s3 || req_putfull_s3
+  val acquire_on_miss_s3 = req_acquire_s3 || req_prefetch_s3 || req_get_s3 || req_put_s3
   val acquire_on_hit_s3 = metaOnHit_s3.state === BRANCH && req_needT_s3 && !req_prefetch_s3
   val need_acquire_s3_a = req_s3.fromA && (Mux(
     dirResult_s3.hit,
@@ -257,7 +266,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   ) || cmo_cbo_s3)
   val need_probe_s3_a = dirResult_s3.hit && metaOnHit_has_clients_s3 && (
     req_get_s3 && (metaOnHit_s3.state === TRUNK) ||
-    req_putfull_s3 ||
+    req_put_s3 ||
     req_cbo_clean_s3 && (metaOnHit_s3.state === TRUNK) ||
     req_cbo_flush_s3 ||
     req_cbo_inval_s3
@@ -270,7 +279,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   val need_cmoresp_s3_a = cmo_cbo_s3
   val need_compack_s3_a = !cmo_cbo_s3
 
-  val need_mshr_s3_a = need_acquire_s3_a || need_probe_s3_a || cache_alias
+  val need_mshr_s3_a = need_acquire_s3_a || need_probe_s3_a || cache_alias || req_putpartial_s3
   
   /**
     * 1. For SnpOnce/SnpOnceFwd, SnpQuery, and SnpStash, only the latest copy of the cacheline is needed without changing
@@ -319,7 +328,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   io.toMSHRCtl.mshr_alloc_s3.bits.state := alloc_state
   io.toMSHRCtl.mshr_alloc_s3.bits.task match { case task =>
     task := req_s3
-    task.bufIdx := 0.U(bufIdxBits.W)
+    task.bufIdx := Mux(req_putpartial_s3, req_s3.bufIdx, 0.U(bufIdxBits.W))
     task.mshrTask := false.B
     task.aliasTask.foreach(_ := cache_alias)
     task.wayMask := 0.U(cacheParams.ways.W)
@@ -489,7 +498,10 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   val hasData_s3_chi = source_req_s3.toTXDAT // whether to respond data to CHI-side
   val hasData_s3 = hasData_s3_tl || hasData_s3_chi
 
-  val need_data_a = dirResult_s3.hit && (req_get_s3 || req_acquireBlock_s3)
+  // Preserve a T-state hit's DS fallback until an optional dirty-client probe
+  // supplies newer data. Misses and upgrades use ReadUnique data instead.
+  val partial_read_hit = req_putpartial_s3 && dirResult_s3.hit && !need_acquire_s3_a
+  val need_data_a = dirResult_s3.hit && (req_get_s3 || req_acquireBlock_s3) || partial_read_hit
   val need_data_b = sinkB_req_s3 && (doRespData || doFwd || nestable_dirResult_s3.hit && nestable_meta_s3.state === TRUNK)
   val need_data_mshr_repl = mshr_refill_s3 && need_repl && !retry
   val need_data_cmo = cmo_cbo_s3 && nestable_dirResult_s3.hit && nestable_meta_s3.dirty
@@ -500,7 +512,8 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
 
   // For Put, only allow write data from PutBuffer into DS when hit with writeable state and no client.
   // Otherwise, we allocate an MSHR for Put and move the data into RefillBuffer.
-  val wen_src_putBuf = steer_s2.putBufRead && dirResult_s3.hit && isT(metaOnHit_s3.state) && !metaOnHit_has_clients_s3
+  val wen_src_putBuf = req_putfull_s3 && steer_s2.putBufRead &&
+    dirResult_s3.hit && isT(metaOnHit_s3.state) && !metaOnHit_has_clients_s3
 
   val wen_src_refillBuf = steer_s2.refillBufRead && req_s3.dsWen && !need_repl && !retry
   val wen_src_releaseBuf = steer_s2.releaseBufRead && req_s3.dsWen
@@ -521,27 +534,48 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   )
   io.toDS.req_s3.bits.set := req_s3.set
   io.toDS.req_s3.bits.wen := ds_wen
-  io.toDS.wdata_s3.data := Mux(
+  val partialMask = Cat((0 until blockBytes).reverse.map(i => Fill(8, io.putBufResp_s3.mask(i))))
+  // useProbeData belongs to the held task, whereas steer_s2 changes during
+  // the second MCP2 SRAM cycle. Keep the selected old bytes stable throughout.
+  val partialOldData = Mux(req_s3.useProbeData,
+    io.releaseBufResp_s3.data, io.refillBufResp_s3.data)
+  val partialData = (partialOldData & ~partialMask) | (io.putBufResp_s3.data.data & partialMask)
+  val partial_merge_s3 = mshr_putack_s3 && req_s3.putPartial
+  io.toDS.wdata_s3.data := Mux(partial_merge_s3, partialData, Mux(
     !mshr_req_s3,
-    Mux(req_putfull_s3, io.putBufResp_s3.data, c_releaseData_s3),
+    Mux(req_putfull_s3, io.putBufResp_s3.data.data, c_releaseData_s3),
     Mux(
       req_s3.useProbeData,
       io.releaseBufResp_s3.data,
       io.refillBufResp_s3.data
     )
-  )
+  ))
+  when (task_s3.valid && partial_merge_s3) {
+    assert(steer_s2.partialMerge && steer_s2.putBufRead,
+      "partial merge lost its owned original PutBuffer payload")
+  }
+  val partial_commit_s3 = task_s3.valid && partial_merge_s3 && !retry && !need_repl
+  when (partial_commit_s3) {
+    assert(ds_wen_s3 || req_s3.denied, "partial store acknowledged before DS write")
+  }
+  // Include the second held SRAM cycle when MCP2 is enabled.
+  val partialCommit = RegNext(partial_commit_s3, false.B)
+  io.toMSHRCtl.partialWriteDone.valid := partialCommit
+  io.toMSHRCtl.partialWriteDone.bits := RegEnable(req_s3.mshrId, partial_commit_s3)
+  io.partialPutRelease.valid := partialCommit
+  io.partialPutRelease.bits := RegEnable(req_s3.bufIdx, partial_commit_s3)
 
   /* ======== Route Put data not consumed by DS to the RefillBuffer ======== */
-  io.refillBufWrite.valid := task_s3.valid && steer_s2.putBufRead && !wen_src_putBuf
+  io.refillBufWrite.valid := task_s3.valid && req_putfull_s3 && steer_s2.putBufRead && !wen_src_putBuf
   io.refillBufWrite.bits.id := io.fromMSHRCtl.mshr_alloc_ptr
-  io.refillBufWrite.bits.data := io.putBufResp_s3
+  io.refillBufWrite.bits.data := io.putBufResp_s3.data
   io.refillBufWrite.bits.beatMask := Fill(beatSize, true.B)
 
   /* ======== Read DS and store data in Buffer ======== */
   // A: need_write_releaseBuf indicates that DS should be read and the data will be written into ReleaseBuffer
   //    need_write_releaseBuf is assigned true when:
   //    inner clients' data is needed, but whether the client will ack data is uncertain, so DS data is also needed
-  val need_write_releaseBuf = need_probe_s3_a && !req_putfull_s3 ||
+  val need_write_releaseBuf = need_probe_s3_a && !req_put_s3 || partial_read_hit ||
     cache_alias ||
     need_data_b && need_mshr_s3_b ||
     need_data_mshr_repl ||
@@ -652,12 +686,13 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     */
   val d_s3_latch = true
   val txdat_s3_latch = true
-  val isD_s3 = Mux(
+  val partial_can_respond = !partial_merge_s3 || (!retry && !need_repl)
+  val isD_s3 = partial_can_respond && Mux(
     mshr_req_s3,
     mshr_cmoresp_s3 && !io.cmoAllBlock.getOrElse(false.B) || mshr_refill_s3 && !retry || mshr_putack_s3,
     req_s3.fromC || req_s3.fromA && !need_mshr_s3_a && !data_unready_s3_tl && req_s3.opcode =/= Hint && !io.cmoAllBlock.getOrElse(false.B)
   )
-  val isD_s3_ready = Mux(
+  val isD_s3_ready = partial_can_respond && Mux(
     mshr_req_s3,
     mshr_cmoresp_s3 && !io.cmoAllBlock.getOrElse(false.B) || mshr_refill_s3 && !retry || mshr_putack_s3,
     req_s3.fromC || req_s3.fromA && !need_mshr_s3_a && !data_unready_s3_tl && req_s3.opcode =/= Hint && !d_s3_latch.B
@@ -854,9 +889,9 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
 
   customL1Hint.io.mshrHintQInfo := io.mshrHintQInfo
   customL1Hint.io.sinkCHintQInfo := io.sinkCHintQInfo
-  customL1Hint.io.retry_s2 := io.retryFastFwd_s2 && task_s2.valid
+  customL1Hint.io.retry_s2 := io.retryFastFwd_s2 && task_s2.valid && !task_s2.bits.partialRepl
   customL1Hint.io.pendingSinkHints := PopCount(Seq(task_s2, task_s3).map { t =>
-    t.valid && t.bits.fromA && !t.bits.mshrTask
+    t.valid && t.bits.fromA && (!t.bits.mshrTask || t.bits.partialRepl)
   })
   io.hintBlockSinkReqEntrance := customL1Hint.io.blockSinkReqEntrance
   io.hintBlockMSHRReqEntrance := customL1Hint.io.blockMSHRReqEntrance
@@ -865,6 +900,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   // overwrite opcode: if sinkReq can respond, use sink_resp_s3.bits.opcode = Grant/GrantData
   customL1Hint.io.s3.task.bits.opcode := Mux(sink_resp_s3.valid, sink_resp_s3.bits.opcode, task_s3.bits.opcode)
   customL1Hint.io.s3.need_mshr := need_mshr_s3_a
+  customL1Hint.io.s3.partialReplAck := partial_commit_s3 && req_s3.partialRepl
   io.matrixDataOutHintReady.foreach(_ := customL1Hint.io.matrixDataOutReady.get)
   customL1Hint.io.matrixDataOutFire.foreach(_ := io.matrixDataOutFire.get)
 
@@ -874,6 +910,11 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   io.releaseBufWrite.bits.id := task_s5.bits.mshrId
   io.releaseBufWrite.bits.data.data := rdata_s5
   io.releaseBufWrite.bits.beatMask := Fill(beatSize, true.B)
+  io.toMSHRCtl.partialReadDone.valid := io.releaseBufWrite.valid &&
+    task_s5.bits.fromA && !task_s5.bits.mshrTask && task_s5.bits.putPartial
+  io.toMSHRCtl.partialReadDone.bits.id := task_s5.bits.mshrId
+  io.toMSHRCtl.partialReadDone.bits.denied := tagError_s5
+  io.toMSHRCtl.partialReadDone.bits.corrupt := dataError_s5
 
   val chnl_valid_s5 = task_s5.valid && !RegNext(chnl_fire_s4, false.B) && !RegNextN(chnl_fire_s3, 2, Some(false.B))
   d_s5.valid := chnl_valid_s5 && isD_s5

@@ -47,6 +47,7 @@ class CustomL1HintIOBundle(implicit p: Parameters) extends L2Bundle {
   val s3 = new L2Bundle {
       val task      = Flipped(ValidIO(new TaskBundle()))
       val need_mshr = Input(Bool())
+      val partialReplAck = Input(Bool())
   }
 
   // output hint
@@ -104,7 +105,8 @@ class CustomL1Hint(implicit p: Parameters) extends L2Module {
   val chn_AccessAckData_s3 = task_s3.valid && !mshrReq_s3 && !need_mshr_s3 && task_s3.bits.fromA && task_s3.bits.opcode === AccessAckData
   val chn_AccessAck_s3 = task_s3.valid && !mshrReq_s3 && !need_mshr_s3 && task_s3.bits.fromA && task_s3.bits.opcode === AccessAck
   val enqBits_s3 = Wire(new HintQueueEntry)
-  val enqValid_s3 = chn_Grant_s3 || chn_GrantData_s3 || chn_AccessAckData_s3 || chn_AccessAck_s3
+  val enqValid_s3 = chn_Grant_s3 || chn_GrantData_s3 || chn_AccessAckData_s3 || chn_AccessAck_s3 ||
+    io.s3.partialReplAck
   enqBits_s3.source := task_s3.bits.sourceId
   enqBits_s3.isKeyword := task_s3.bits.isKeyword.getOrElse(false.B)
   enqBits_s3.isGrantData := chn_GrantData_s3
