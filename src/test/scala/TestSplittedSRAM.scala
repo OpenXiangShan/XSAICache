@@ -15,6 +15,7 @@ import svsim.verilator.Backend.CompilationSettings.TraceKind
 object TestSplittedSRAM extends App with ChiselSim {
   val dataw = 24
   val nsets = 32
+  val setSplit = 2
   val nways = 18
   val ntests = 16
   val dumpVcd = false
@@ -33,14 +34,16 @@ object TestSplittedSRAM extends App with ChiselSim {
     HasSimulator.default
 
   simulate(
-    new SplittedSRAM(UInt(dataw.W), set = nsets, way = nways, setSplit = 2, waySplit = 3, dataSplit = 4,
-      shouldReset = false, singlePort = true))
+    new SplittedSRAM(UInt(dataw.W), set = nsets, way = nways, setSplit = setSplit, waySplit = 3, dataSplit = 4,
+      shouldReset = true, singlePort = true, readMCP2 = false))
   { s =>
     val randomWaymask = new Random(12)
     val randomData = new Random(34)
     val randomSet = new Random(56)
     var correctData = ArrayBuffer.fill(nsets)(ArrayBuffer.fill(nways)(0))
-    s.clock.step(2)
+    s.io.w.req.valid.poke(false.B)
+    s.io.r.req.valid.poke(false.B)
+    s.clock.step(nsets / setSplit)
 
     for (i <- 0 until ntests) {
       val data = (0 until nways).map(_ => randomData.nextInt(1 << dataw))
@@ -56,6 +59,7 @@ object TestSplittedSRAM extends App with ChiselSim {
           correctData(set)(w) = if ((waymask & (1 << w)) != 0) data(w) else correctData(set)(w)
       }
 
+      s.io.w.req.ready.expect(true.B)
       s.clock.step(1)
       s.io.w.req.valid.poke(false.B)
 
@@ -63,6 +67,7 @@ object TestSplittedSRAM extends App with ChiselSim {
       s.io.r.req.valid.poke(true.B)
       s.io.r.req.bits.setIdx.poke(set.U)
 
+      s.io.r.req.ready.expect(true.B)
       s.clock.step(1)
       s.io.r.req.valid.poke(false.B)
 
@@ -70,7 +75,6 @@ object TestSplittedSRAM extends App with ChiselSim {
         w => s.io.r.resp.data(w).expect(correctData(set)(w).U)
       }
       s.clock.step(1)
-
       println(s"passed $i")
     }
   }
@@ -102,6 +106,7 @@ object TestSplittedSRAM extends App with ChiselSim {
       s.io.r.req.valid.poke(false.B)
       s.clock.step()
     }
+    println("passed directed split-SRAM masked writes and read arbitration")
   }
 }
 
