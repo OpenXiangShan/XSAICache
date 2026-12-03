@@ -61,6 +61,10 @@ class RefillUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
     val respData = Flipped(ValidIO(new RespWithData()))
     val resp = Flipped(ValidIO(new Resp()))
 
+    /* Memory data, including write-buffer forwarding, for ReadOnce allocations. */
+    val memRespData = Flipped(ValidIO(new RespWithData()))
+    val bypassData = Flipped(Vec(beatSize, ValidIO(new RespWithData())))
+
     /* refill data read */
     val read = Flipped(ValidIO(new RefillBufRead()))
     val data = Output(new DSBlock())
@@ -129,6 +133,31 @@ class RefillUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
     }
   }
 
+  // ReadOnce refills have no snoop dependency. Keep them live until every
+  // memory beat arrives, and merge simultaneous write-buffer bypass beats.
+  buffer.foreach { entry =>
+    val memoryRefill = entry.valid && entry.task.chiOpcode === ReadOnce && !entry.task.replSnp
+    val sources = Seq(io.memRespData) ++ io.bypassData
+    val matches = sources.map(r => memoryRefill && r.valid &&
+      r.bits.txnID === entry.task.reqID && r.bits.opcode === CompData)
+    val received = VecInit((0 until beatSize).map { i =>
+      val beatMatches = sources.zip(matches).map { case (r, matched) =>
+        matched && (r.bits.dataID >> log2Ceil(beatBytes / 16)) === i.U
+      }
+      when(Cat(beatMatches).orR) {
+        entry.data.data(i) := Mux1H(beatMatches, sources.map(_.bits.data))
+      }
+      Cat(beatMatches).orR
+    }).asUInt
+    when(received.orR) {
+      val newBeatValids = entry.beatValids.asUInt | received
+      entry.beatValids := VecInit(newBeatValids.asBools)
+      entry.state.w_datRsp := newBeatValids.andR
+      // ReadOnce never transfers dirty ownership to the requester or LLC.
+      entry.task.resp := I
+    }
+  }
+
   when(rsp.valid) {
     val update_vec = buffer.map(e =>
       e.task.reqID === rsp.bits.txnID && e.valid && !e.state.w_snpRsp && rsp.bits.opcode === SnpResp
@@ -184,7 +213,9 @@ class RefillUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
 
   /* Dealloc */
   buffer.foreach {e =>
-    val cancel = e.valid && !e.state.w_datRsp && !e.isWrite && e.state.w_snpRsp && !e.beatValids.asUInt.orR
+    val waitingForMemory = e.task.chiOpcode === ReadOnce && !e.task.replSnp
+    val cancel = e.valid && !e.state.w_datRsp && !e.isWrite && !waitingForMemory &&
+      e.state.w_snpRsp && !e.beatValids.asUInt.orR
     when(cancel) {
       e.valid := false.B
     }
