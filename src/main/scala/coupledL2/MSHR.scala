@@ -61,6 +61,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     val nestedwbData = Output(Bool())
     val aMergeTask = Flipped(ValidIO(new TaskBundle))
     val replResp = Flipped(ValidIO(new ReplacerResult))
+    val silentEvictDone = Input(Bool())
     val pCrd = new PCrdQueryBundle
   })
 
@@ -69,6 +70,8 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   val gotT = RegInit(false.B) // L3 might return T even though L2 wants B
   val gotDirty = RegInit(false.B)
   val gotGrantData = RegInit(false.B)
+  // Provenance of this transaction, independent of the victim and merge hints.
+  val readOnceSent = RegInit(false.B)
   val probeDirty = RegInit(false.B)
   val releaseDirty = RegInit(false.B)
   val timer = RegInit(0.U(64.W)) // for performance analysis
@@ -137,6 +140,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     gotT        := false.B
     gotDirty    := false.B
     gotGrantData := false.B
+    readOnceSent := false.B
     probeDirty  := false.B
     releaseDirty := false.B
     timer       := 1.U
@@ -180,6 +184,17 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   val req_cboInval = req.fromA && req.opcode === CBOInval
 
   val cmo_cbo = req_cboClean || req_cboFlush || req_cboInval
+
+  val req_matrixReadOnce = req.matrixReadOnce.getOrElse(false.B)
+  // Only uncached TileLink Get may retain an immutable, untracked copy.
+  // Acquires and mergeable prefetches must establish normal CHI coherence.
+  val req_readOnceMiss = req.fromA && req_get && req_matrixReadOnce && !dirResult.hit
+  // A clean line filled by a marked matrix read may be overwritten without a
+  // downstream eviction request. Dirty lines always retain the normal path.
+  val nestedDirty = req_valid && state.w_replResp && meta.state =/= INVALID &&
+    dirResult.set === io.nestedwb.set && dirResult.tag === io.nestedwb.tag && io.nestedwb.c_set_dirty
+  val isSilentEvict = !dirResult.hit && !cmo_cbo &&
+    meta.matrixReadOnce.getOrElse(false.B) && !meta.dirty && !probeDirty && !nestedDirty
 
   // *NOTICE: WriteBack/WriteClean(s) with nested snoops that passed dirty were not considered as
   //          a nested hit here, which would no longer pass latest data to lower tier memories.
@@ -255,7 +270,8 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
 
   val gotUD = meta.dirty //TC/TTC -> UD
   val promoteT_normal =  dirResult.hit && meta_no_client && meta.state === TIP
-  val promoteT_L3     = !dirResult.hit && gotT
+  // DMT can return CompData_UC for ReadOnce without granting RN ownership.
+  val promoteT_L3     = !dirResult.hit && gotT && !readOnceSent
   val promoteT_alias  =  dirResult.hit && req.aliasTask.getOrElse(false.B) && (meta.state === TRUNK || meta.state === TIP)
   // under above circumstances, we grant T to L1 even if it wants B
   val req_promoteT = (req_acquire || req_get || req_prefetch) && (promoteT_normal || promoteT_L3 || promoteT_alias)
@@ -280,7 +296,12 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   val wcompack_valid = !state.s_wcompack.get && state.s_rcompack.get // wcompack can only be sent after rcompack
   io.tasks.txrsp.valid := rcompack_valid || wcompack_valid
   io.tasks.source_b.valid := !state.s_pprobe || !state.s_rprobe
-  val mp_release_valid = release_valid1
+  // A client victim needs a local release task to write the deferred refill
+  // after probing. MainPipe suppresses its downstream Evict and acknowledges
+  // the local write before this MSHR can release its buffers.
+  // A nested ReleaseData changes the victim this cycle. Wait until its dirty
+  // state and data are visible before choosing a writeback opcode.
+  val mp_release_valid = release_valid1 && !nestedDirty
   val mp_cbwrdata_valid = !state.s_cbwrdata.getOrElse(true.B) && state.w_releaseack
   val mp_probeack_valid = !state.s_probeack && state.w_pprobeacklast
   val pending_grant_valid = (!state.s_refill || (!state.s_cmoresp && state.w_releaseack && state.s_cbwrdata.get)) &&
@@ -358,10 +379,12 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   val isWriteBackFull = !req_cboClean && !req_cboInval && isT(meta.state) && meta.dirty
   val isWriteEvictFull = false.B
   val isWriteEvictOrEvict = afterIssueEbOrElse(
-    !req_cboFlush && !req_cboInval && !isWriteCleanFull && !isWriteBackFull && !isWriteEvictFull,
+    !req_cboFlush && !req_cboInval && !isWriteCleanFull && !isWriteBackFull && !isWriteEvictFull &&
+      !isSilentEvict,
     false.B
   )
-  val isEvict = !isWriteCleanFull && !isWriteBackFull && !isWriteEvictFull && !isWriteEvictOrEvict
+  val isEvict = !isWriteCleanFull && !isWriteBackFull && !isWriteEvictFull &&
+    !isWriteEvictOrEvict && !isSilentEvict
   val a_task = {
     val oa = io.tasks.txreq.bits
     oa := 0.U.asTypeOf(io.tasks.txreq.bits.cloneType)
@@ -389,6 +412,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       req_cboFlush                                       -> CleanInvalid,
       req_cboInval                                       -> MakeInvalid,
       (req_acquirePerm || req_putfull)                   -> MakeUnique,
+      req_readOnceMiss                                   -> ReadOnce,
       req_needT                                          -> ReadUnique,
       req_needB /* Default */                            -> ReadNotSharedDirty
     ))
@@ -415,7 +439,9 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     )
     oa.memAttr := MemAttr(
       cacheable = true.B,
-      allocate = !release_valid2 || !isEvict && !cmo_cbo,
+      // Keep marked weights in L2, but let a downstream ReadOnce miss use DMT
+      // instead of allocating an LLC copy and routing the data through HN.
+      allocate = Mux(release_valid2, !isEvict && !cmo_cbo, !req_readOnceMiss),
       device = false.B,
       ewa = true.B
     )
@@ -427,6 +453,8 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     oa.mpam.foreach(_ := MPAM(oa.ns))
     oa
   }
+  assert(!(req_valid && req_readOnceMiss && !release_valid2 && a_task.opcode =/= ReadOnce),
+    "a marked read miss must issue CHI ReadOnce")
 
   val b_task = {
     val ob = io.tasks.source_b.bits
@@ -491,6 +519,8 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     // When refillBuf has no valid data, it should be avoided to write data of RefillBuf to DS which is MCP2
     mp_release.dsWen := !req_acquirePerm
     mp_release.replTask := true.B
+    // On a release task this marks a local-only refill, after a clean probe.
+    mp_release.matrixReadOnce.foreach(_ := isSilentEvict)
     mp_release.cmoTask := cmo_cbo
     mp_release.wayMask := 0.U(cacheParams.ways.W)
     mp_release.reqSource := 0.U(MemReqSource.reqSourceBits.W)
@@ -510,6 +540,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     mp_release.homeNID.get := 0.U
     mp_release.dbID.get := 0.U 
     mp_release.chiOpcode.get := ParallelPriorityMux(Seq(
+      isSilentEvict        -> Evict, // local task encoding; never sent on CHI
       isWriteBackFull       -> WriteBackFull,
       isWriteEvictFull      -> WriteEvictFull,
       isWriteEvictOrEvict   -> afterIssueEbOrElse(WriteEvictOrEvict, DontCare),
@@ -675,7 +706,8 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       clients = meta.clients & Fill(clientBits, !snpToN),
       alias = meta.alias, //[Alias] Keep alias bits unchanged
       prefetch = !snpToN && meta_pft,
-      accessed = !snpToN && meta.accessed
+      accessed = !snpToN && meta.accessed,
+      matrixReadOnce = meta.matrixReadOnce.getOrElse(false.B) && !snpToN && !tagErr && !probeDirty
     )
     mp_probeack.metaWen := !req.snpHitReleaseToInval
     mp_probeack.tagWen := false.B
@@ -807,7 +839,12 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       alias = Some(aliasFinal),
       prefetch = req_prefetch || dirResult.hit && meta_pft,
       pfsrc = PfSource.fromMemReqSource(req.reqSource),
-      accessed = req_putfull || req_acquire || req_get
+      accessed = req_putfull || req_acquire || req_get,
+      matrixReadOnce = Mux(
+        gotGrantData,
+        readOnceSent,
+        dirResult.hit && meta.matrixReadOnce.getOrElse(false.B) && !req_acquire
+      ) && !req_putfull && !gotDirty && !probeDirty && !(dirResult.hit && meta.dirty)
     )
     mp_grant.metaWen := !cmo_cbo && !denied
     mp_grant.tagWen := !cmo_cbo && !dirResult.hit && !denied
@@ -855,6 +892,9 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       prefetch = false.B,
       accessed = true.B
     )
+    // A late demand hint cannot turn a coherent prefetch fill into ReadOnce.
+    mp_grant.aMergeTask.matrixReadOnce.foreach(_ := false.B)
+    mp_grant.aMergeTask.meta.matrixReadOnce.foreach(_ := false.B)
     mp_grant.aMergeTask.pc.foreach(_ := merge_task.pc.getOrElse(0.U))
     mp_grant.aMergeTask.matrixPrefetchTag.foreach(_ := merge_task.matrixPrefetchTag.getOrElse(0.U))
 
@@ -1048,6 +1088,9 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
 
   /* ======== Task update ======== */
   when (io.tasks.txreq.fire) {
+    when (!release_valid2) {
+      readOnceSent := a_task.opcode === ReadOnce
+    }
     // *NOTICE: Two parts of CMO procedure (release, acquire) were all possible to be retried.
     state.s_acquire := Mux(cmo_cbo, state.s_acquire || state.w_releaseack, true.B)
     when (!state.s_reissue.get) {
@@ -1081,6 +1124,9 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       req_released_likelyShared := mp_release.likelyshared.get
       state.s_release := true.B
       state.s_cbwrdata.get := isEvict
+      when (isSilentEvict) {
+        state.s_cbwrdata.get := true.B
+      }
       when (isEvict) {
         meta.state := INVALID
         meta.dirty := false.B
@@ -1097,6 +1143,14 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       state.s_cmometaw := true.B
     }
   }
+
+  // Keep refill data and the way reserved until MainPipe commits the write.
+  when (io.silentEvictDone) {
+    state.w_releaseack := true.B
+    meta.state := INVALID
+  }
+  XSPerfAccumulate("matrix_readonce_miss", io.tasks.txreq.fire &&
+    a_task.opcode === ReadOnce && !readOnceSent)
 
   /*                      Handling response
 
@@ -1123,6 +1177,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     when (c_resp.bits.opcode === ProbeAckData) {
       probeDirty := true.B
       meta.dirty := true.B
+      meta.matrixReadOnce.foreach(_ := false.B)
     }
     when (isToN(c_resp.bits.param)) {
       meta.state := Mux(isT(meta.state), TIP, meta.state)
@@ -1279,6 +1334,14 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
 
   // replay
   val replResp = io.replResp.bits
+  val silentEvictVictim = !dirResult.hit && !cmo_cbo &&
+    replResp.meta.matrixReadOnce.getOrElse(false.B) && !replResp.meta.dirty
+  // Count the committed no-client overwrite, or the deferred local refill,
+  // once per victim. Replacer retries and stalled schedules are not events.
+  XSPerfAccumulate("matrix_silent_evict",
+    io.replResp.valid && !replResp.retry && !state.w_replResp && silentEvictVictim &&
+      replResp.meta.state =/= INVALID && !replResp.meta.clients.orR ||
+    io.silentEvictDone && req_valid && !state.w_releaseack)
   when (io.replResp.valid && replResp.retry) {
     state.s_refill := false.B
     state.s_retry := false.B
@@ -1302,9 +1365,18 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     // 3. differet way, we need to update meta and release that way
     // if meta has client, rprobe client
     when (replResp.meta.state =/= INVALID) {
-      // set release flags
-      state.s_release := false.B
-      state.w_releaseack := false.B
+      // Ordinary victims need a downstream release. A clean immutable matrix
+      // victim still needs any upper-client probes, but completes replacement
+      // locally without issuing Evict/WriteEvict.
+      when (silentEvictVictim) {
+        when (replResp.meta.clients.orR) {
+          state.s_release := false.B
+          state.w_releaseack := false.B
+        }
+      }.otherwise {
+        state.s_release := false.B
+        state.w_releaseack := false.B
+      }
       // rprobe clients if any
       when (replResp.meta.clients.orR) {
         state.s_rprobe := false.B
@@ -1393,6 +1465,12 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
 
   assert(!(c_resp.valid && !io.status.bits.w_c_resp))
   assert(!(rxrsp.valid && rxrsp.bits.chiOpcode.get =/= PCrdGrant && !io.status.bits.w_d_resp))
+  assert(!(req_valid && req_matrixReadOnce && req_putfull),
+    "matrixReadOnce must not be attached to a write request")
+  assert(!(req_valid && isSilentEvict && meta.dirty),
+    "a dirty matrix line must not be silently evicted")
+  assert(!(req_valid && isSilentEvict && (isWriteBackFull || isWriteEvictOrEvict || isEvict)),
+    "silent eviction must not generate a writeback or evict opcode")
 
   /* ======== Handling Nested C ======== */
   // for A miss, only when replResp do we finally choose a way, allowing nested C
@@ -1411,6 +1489,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   when (nestedwb_match) {
     when (io.nestedwb.c_set_dirty) {
       meta.dirty := true.B
+      meta.matrixReadOnce.foreach(_ := false.B)
       meta.state := TIP
       meta.clients := Fill(clientBits, false.B)
       releaseDirty := true.B
@@ -1436,6 +1515,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     }
     when (io.nestedwb.b_toN.get && req.fromA) {
       meta.state := INVALID
+      meta.matrixReadOnce.foreach(_ := false.B)
       dirResult.hit := false.B
       meta.clients := Fill(clientBits, false.B)
       state.w_replResp := cmo_cbo // never query replacer on CMO

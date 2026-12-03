@@ -75,6 +75,9 @@ case class AmeChannelField() extends BundleField[UInt](AmeChannelKey, Output(UIn
 case object AmeIndexKey extends ControlKey[UInt](name = "AmeIndex")
 case class AmeIndexField() extends BundleField[UInt](AmeIndexKey, Output(UInt(64.W)), _ := 0.U(64.W))
 
+case object MatrixReadOnceKey extends ControlKey[Bool](name = "MatrixReadOnce")
+case class MatrixReadOnceField() extends BundleField[Bool](MatrixReadOnceKey, Output(Bool()), _ := false.B)
+
 //memblock pass pc of load_miss to l2
 case object PCKey extends ControlKey[UInt]("pc")
 case class PCField(width: Int) extends BundleField[UInt](PCKey, Output(UInt(width.W)), _ := 0.U(width.W))
@@ -159,7 +162,7 @@ case class L2Param(
   PrivateClintRange: Option[AddressSet] = None
 ) {
   def fullReqKey(enableMatrix: Boolean): Seq[BundleKeyBase] = reqKey ++
-    (if (enableMatrix) Seq(MatrixKey, AmeChannelKey, AmeIndexKey, MatrixPrefetchTagKey) else Nil)
+    (if (enableMatrix) Seq(MatrixKey, AmeChannelKey, AmeIndexKey, MatrixReadOnceKey, MatrixPrefetchTagKey) else Nil)
   def toCacheParams: CacheParameters = CacheParameters(
     name = name,
     sets = sets,

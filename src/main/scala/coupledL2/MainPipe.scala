@@ -69,6 +69,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     /* send task to MSHRCtl at stage 3 */
     val toMSHRCtl = new Bundle() {
       val mshr_alloc_s3 = ValidIO(new MSHRRequest())
+      val silentEvictDone_s3 = ValidIO(UInt(mshrBits.W))
     }
 
     val fromMSHRCtl = new Bundle() {
@@ -207,6 +208,10 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   val mshr_writeEvictOrEvict_s3 = mshr_req_s3 && req_s3.toTXREQ &&
     afterIssueEbOrElse(req_s3.chiOpcode.get === WriteEvictOrEvict, false.B)
   val mshr_evict_s3             = mshr_req_s3 && req_s3.toTXREQ && req_s3.chiOpcode.get === Evict
+  val mshr_silent_evict_s3      = mshr_evict_s3 && req_s3.opcode === Release &&
+    req_s3.matrixReadOnce.getOrElse(false.B)
+  io.toMSHRCtl.silentEvictDone_s3.valid := task_s3.valid && mshr_silent_evict_s3
+  io.toMSHRCtl.silentEvictDone_s3.bits := req_s3.mshrId
   
   val mshr_cbWrData_s3          = mshr_req_s3 && req_s3.toTXDAT && req_s3.chiOpcode.get === CopyBackWrData
 
@@ -243,13 +248,23 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   val mshr_refill_s3 = mshr_accessackdata_s3 || mshr_putack_s3 || mshr_hintack_s3 || mshr_grant_s3 // needs refill to L2 DS
   val replResp_valid_hold = io.replResp.bits.validHold
   val retry = replResp_valid_hold && io.replResp.bits.retry
-  val need_repl = replResp_valid_hold && io.replResp.bits.meta.state =/= INVALID && req_s3.replTask
+  // A clean immutable matrix line can be overwritten directly after the
+  // refill. Ordinary replacement still needs the old line in ReleaseBuffer
+  // so that MSHR can issue WriteBack/Evict as before.
+  val replRespSilentEvict = replResp_valid_hold && req_s3.replTask &&
+    io.replResp.bits.meta.matrixReadOnce.getOrElse(false.B) && !io.replResp.bits.meta.dirty &&
+    !io.replResp.bits.meta.clients.orR
+  val need_repl = replResp_valid_hold && io.replResp.bits.meta.state =/= INVALID &&
+    req_s3.replTask && !replRespSilentEvict
 
   /* ======== Interact with MSHR ======== */
   // *NOTICE: A Channel requests should be blocked by RequestBuffer when MSHR nestable,
   //          'nestable_*' must not be used here.
   val acquire_on_miss_s3 = req_acquire_s3 || req_prefetch_s3 || req_get_s3 || req_putfull_s3
-  val acquire_on_hit_s3 = metaOnHit_s3.state === BRANCH && req_needT_s3 && !req_prefetch_s3
+  // ReadOnce copies have no RN entry below us. Any coherent Acquire, including
+  // NtoB, must register with the home before L2 can grant client permission.
+  val acquire_on_hit_s3 = metaOnHit_s3.state === BRANCH && req_needT_s3 && !req_prefetch_s3 ||
+    metaOnHit_s3.matrixReadOnce.getOrElse(false.B) && (req_acquire_s3 || req_putfull_s3)
   val need_acquire_s3_a = req_s3.fromA && (Mux(
     dirResult_s3.hit,
     acquire_on_hit_s3,
@@ -262,7 +277,12 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     req_cbo_flush_s3 ||
     req_cbo_inval_s3
   )
-  val need_release_s3_a = dirResult_s3.hit && (
+  // A clean ReadOnce copy owns no RN state below L2. Propagate the CBO as
+  // usual, but never precede it with a fictitious release of that local copy.
+  val cmoUntrackedClean_s3 = cmo_cbo_s3 && dirResult_s3.hit &&
+    metaOnHit_s3.matrixReadOnce.getOrElse(false.B) && !metaOnHit_s3.dirty &&
+    !metaOnHit_has_clients_s3
+  val need_release_s3_a = dirResult_s3.hit && !cmoUntrackedClean_s3 && (
     req_cbo_clean_s3 && (!need_probe_s3_a && metaOnHit_s3.dirty) ||
     req_cbo_flush_s3 && (isValid(metaOnHit_s3.state)) ||
     req_cbo_inval_s3 && (isValid(metaOnHit_s3.state))
@@ -564,7 +584,8 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     )
   val metaW_valid_s3_c = sinkC_req_s3 && dirResult_s3.hit
   val metaW_valid_s3_mshr = mshr_req_s3 && req_s3.metaWen && !(mshr_refill_s3 && retry)
-  val metaW_valid_s3_cmo = req_cbo_inval_s3 && dirResult_s3.hit
+  val metaW_valid_s3_cmo = req_cbo_inval_s3 && dirResult_s3.hit ||
+    req_cbo_flush_s3 && cmoUntrackedClean_s3
   require(clientBits == 1)
 
   val metaW_s3_a_alias = Mux(
@@ -579,7 +600,8 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     alias = Some(metaW_s3_a_alias),
     accessed = true.B,
     tagErr = metaOnHit_s3.tagErr,
-    dataErr = metaOnHit_s3.dataErr
+    dataErr = metaOnHit_s3.dataErr,
+    matrixReadOnce = metaOnHit_s3.matrixReadOnce.getOrElse(false.B) && !req_putfull_s3
   )
   val metaW_s3_b = Mux(isSnpToN(req_s3.chiOpcode.get), MetaEntry(),
     MetaEntry(
@@ -589,7 +611,8 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
       alias = metaOnHit_s3.alias,
       accessed = metaOnHit_s3.accessed,
       tagErr = metaOnHit_s3.tagErr,
-      dataErr = metaOnHit_s3.dataErr
+      dataErr = metaOnHit_s3.dataErr,
+      matrixReadOnce = metaOnHit_s3.matrixReadOnce.getOrElse(false.B)
     )
   )
   val metaW_s3_c = MetaEntry(
@@ -599,7 +622,8 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     alias = metaOnHit_s3.alias,
     accessed = metaOnHit_s3.accessed,
     tagErr = Mux(wen_c, req_s3.denied, metaOnHit_s3.tagErr),
-    dataErr = Mux(wen_c, req_s3.corrupt, metaOnHit_s3.dataErr) // update error when write DS
+    dataErr = Mux(wen_c, req_s3.corrupt, metaOnHit_s3.dataErr), // update error when write DS
+    matrixReadOnce = metaOnHit_s3.matrixReadOnce.getOrElse(false.B) && !wen_c
   )
   // use merge_meta if mergeA
   val metaW_s3_mshr = WireInit(Mux(req_s3.mergeA, req_s3.aMergeTask.meta, req_s3.meta))
@@ -639,7 +663,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   val chnl_fire_s3 = d_s3.fire || txreq_s3.fire || txrsp_s3.fire || txdat_s3.fire
   val req_drop_s3 = !need_write_releaseBuf && (
     !mshr_req_s3 && need_mshr_s3 || chnl_fire_s3
-  ) || mshr_refill_s3 && retry
+  ) || mshr_refill_s3 && retry || mshr_silent_evict_s3
 
   val data_unready_s3 = hasData_s3 && !mshr_req_s3
   val data_unready_s3_tl = hasData_s3_tl && !mshr_req_s3
@@ -680,7 +704,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
       (doRespData && (!data_unready_s3 || req_s3.snpHitRelease && req_s3.snpHitReleaseWithData))
   )
   val isTXREQ_s3 = mshr_req_s3 && (mshr_writeBackFull_s3 || mshr_writeCleanFull_s3 || 
-     mshr_writeEvictFull_s3 || mshr_writeEvictOrEvict_s3 || mshr_evict_s3)
+     mshr_writeEvictFull_s3 || mshr_writeEvictOrEvict_s3 || mshr_evict_s3) && !mshr_silent_evict_s3
 
   txreq_s3.valid := task_s3.valid && isTXREQ_s3
   txrsp_s3.valid := task_s3.valid && isTXRSP_s3
