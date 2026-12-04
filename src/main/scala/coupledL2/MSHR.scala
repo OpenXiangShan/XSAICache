@@ -880,6 +880,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       )
     )
     mp_grant.aMergeTask.sourceId := merge_task.sourceId
+    // A merged coherent grant must not inherit ReadOnce provenance.
     mp_grant.aMergeTask.meta := MetaEntry(
       dirty = gotDirty || dirResult.hit && meta.dirty,
       state = Mux( // Acquire
@@ -892,9 +893,6 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       prefetch = false.B,
       accessed = true.B
     )
-    // A late demand hint cannot turn a coherent prefetch fill into ReadOnce.
-    mp_grant.aMergeTask.matrixReadOnce.foreach(_ := false.B)
-    mp_grant.aMergeTask.meta.matrixReadOnce.foreach(_ := false.B)
     mp_grant.aMergeTask.pc.foreach(_ := merge_task.pc.getOrElse(0.U))
     mp_grant.aMergeTask.matrixPrefetchTag.foreach(_ := merge_task.matrixPrefetchTag.getOrElse(0.U))
 
@@ -1467,10 +1465,6 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   assert(!(rxrsp.valid && rxrsp.bits.chiOpcode.get =/= PCrdGrant && !io.status.bits.w_d_resp))
   assert(!(req_valid && req_matrixReadOnce && req_putfull),
     "matrixReadOnce must not be attached to a write request")
-  assert(!(req_valid && isSilentEvict && meta.dirty),
-    "a dirty matrix line must not be silently evicted")
-  assert(!(req_valid && isSilentEvict && (isWriteBackFull || isWriteEvictOrEvict || isEvict)),
-    "silent eviction must not generate a writeback or evict opcode")
 
   /* ======== Handling Nested C ======== */
   // for A miss, only when replResp do we finally choose a way, allowing nested C

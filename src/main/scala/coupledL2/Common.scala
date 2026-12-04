@@ -67,8 +67,6 @@ class MergeTaskBundle(implicit p: Parameters) extends L2Bundle {
   val meta = new MetaEntry()
   val pc = pcBitOpt.map(_ => UInt(pcBitOpt.get.W))    // pc of demand req 
   val matrixPrefetchTag = Option.when(enableMatrix)(UInt(MatrixPrefetchTagCodec.width.W))
-  // A matrix read known to be backed by immutable weight data.
-  val matrixReadOnce = Option.when(enableMatrix)(Bool())
 }
 
 class MatrixDataBundle(implicit p: Parameters) extends L2Bundle {
