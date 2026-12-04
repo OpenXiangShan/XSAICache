@@ -275,12 +275,9 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
 
   val gotUD = meta.dirty //TC/TTC -> UD
   val promoteT_normal =  dirResult.hit && meta_no_client && meta.state === TIP
-  val promoteT_L3 = if (enableWeightReadOnce) {
-    // DMT can return CompData_UC for ReadOnce without granting RN ownership.
-    !dirResult.hit && gotT && !readOnceSent.get
-  } else {
-    !dirResult.hit && gotT
-  }
+  val promoteT_L3_base = !dirResult.hit && gotT
+  // DMT can return CompData_UC for ReadOnce without granting RN ownership.
+  val promoteT_L3 = readOnceSent.fold(promoteT_L3_base)(sent => promoteT_L3_base && !sent)
   val promoteT_alias  =  dirResult.hit && req.aliasTask.getOrElse(false.B) && (meta.state === TRUNK || meta.state === TIP)
   // under above circumstances, we grant T to L1 even if it wants B
   val req_promoteT = (req_acquire || req_get || req_prefetch) && (promoteT_normal || promoteT_L3 || promoteT_alias)
@@ -305,16 +302,12 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   val wcompack_valid = !state.s_wcompack.get && state.s_rcompack.get // wcompack can only be sent after rcompack
   io.tasks.txrsp.valid := rcompack_valid || wcompack_valid
   io.tasks.source_b.valid := !state.s_pprobe || !state.s_rprobe
-  val mp_release_valid = if (enableWeightReadOnce) {
-    // A client victim needs a local release task to write the deferred refill
-    // after probing. MainPipe suppresses its downstream Evict and acknowledges
-    // the local write before this MSHR can release its buffers.
-    // A nested ReleaseData changes the victim this cycle. Wait until its dirty
-    // state and data are visible before choosing a writeback opcode.
-    release_valid1 && !nestedDirty.get
-  } else {
-    release_valid1
-  }
+  // A client victim needs a local release task to write the deferred refill
+  // after probing. MainPipe suppresses its downstream Evict and acknowledges
+  // the local write before this MSHR can release its buffers.
+  // A nested ReleaseData changes the victim this cycle. Wait until its dirty
+  // state and data are visible before choosing a writeback opcode.
+  val mp_release_valid = nestedDirty.fold(release_valid1)(dirty => release_valid1 && !dirty)
   val mp_cbwrdata_valid = !state.s_cbwrdata.getOrElse(true.B) && state.w_releaseack
   val mp_probeack_valid = !state.s_probeack && state.w_pprobeacklast
   val pending_grant_valid = (!state.s_refill || (!state.s_cmoresp && state.w_releaseack && state.s_cbwrdata.get)) &&
@@ -391,23 +384,14 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   val isWriteCleanFull = req_cboClean
   val isWriteBackFull = !req_cboClean && !req_cboInval && isT(meta.state) && meta.dirty
   val isWriteEvictFull = false.B
-  val isWriteEvictOrEvict = if (enableWeightReadOnce) {
-    afterIssueEbOrElse(
-      !req_cboFlush && !req_cboInval && !isWriteCleanFull && !isWriteBackFull && !isWriteEvictFull &&
-        !isSilentEvict.get,
-      false.B
-    )
-  } else {
-    afterIssueEbOrElse(
-      !req_cboFlush && !req_cboInval && !isWriteCleanFull && !isWriteBackFull && !isWriteEvictFull,
-      false.B
-    )
-  }
-  val isEvict = if (enableWeightReadOnce) {
-    !isWriteCleanFull && !isWriteBackFull && !isWriteEvictFull && !isWriteEvictOrEvict && !isSilentEvict.get
-  } else {
-    !isWriteCleanFull && !isWriteBackFull && !isWriteEvictFull && !isWriteEvictOrEvict
-  }
+  val isWriteEvictOrEvict_base =
+    !req_cboFlush && !req_cboInval && !isWriteCleanFull && !isWriteBackFull && !isWriteEvictFull
+  val isWriteEvictOrEvict = afterIssueEbOrElse(
+    isSilentEvict.fold(isWriteEvictOrEvict_base)(silent => isWriteEvictOrEvict_base && !silent),
+    false.B
+  )
+  val isEvict_base = !isWriteCleanFull && !isWriteBackFull && !isWriteEvictFull && !isWriteEvictOrEvict
+  val isEvict = isSilentEvict.fold(isEvict_base)(silent => isEvict_base && !silent)
   val a_task = {
     val oa = io.tasks.txreq.bits
     oa := 0.U.asTypeOf(io.tasks.txreq.bits.cloneType)
@@ -465,23 +449,16 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       afterIssueEbOrElse(req_released_chiOpcode === WriteEvictOrEvict, false.B),
       !cmo_cbo
     )
-    if (enableWeightReadOnce) {
-      oa.memAttr := MemAttr(
-        cacheable = true.B,
-        // Keep marked weights in L2, but let a downstream ReadOnce miss use DMT
-        // instead of allocating an LLC copy and routing the data through HN.
-        allocate = Mux(release_valid2, !isEvict && !cmo_cbo, !req_readOnceMiss.get),
-        device = false.B,
-        ewa = true.B
-      )
-    } else {
-      oa.memAttr := MemAttr(
-        cacheable = true.B,
-        allocate = !release_valid2 || !isEvict && !cmo_cbo,
-        device = false.B,
-        ewa = true.B
-      )
-    }
+    oa.memAttr := MemAttr(
+      cacheable = true.B,
+      // Keep marked weights in L2, but let a downstream ReadOnce miss use DMT
+      // instead of allocating an LLC copy and routing the data through HN.
+      allocate = req_readOnceMiss.fold(!release_valid2 || !isEvict && !cmo_cbo) { readOnceMiss =>
+        Mux(release_valid2, !isEvict && !cmo_cbo, !readOnceMiss)
+      },
+      device = false.B,
+      ewa = true.B
+    )
     oa.snpAttr := true.B
     oa.lpIDWithPadding := 0.U
     oa.excl := false.B
@@ -490,8 +467,8 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     oa.mpam.foreach(_ := MPAM(oa.ns))
     oa
   }
-  if (enableWeightReadOnce) {
-    assert(!(req_valid && req_readOnceMiss.get && !release_valid2 && a_task.opcode =/= ReadOnce),
+  req_readOnceMiss.foreach { readOnceMiss =>
+    assert(!(req_valid && readOnceMiss && !release_valid2 && a_task.opcode =/= ReadOnce),
       "a marked read miss must issue CHI ReadOnce")
   }
 
@@ -558,10 +535,8 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     // When refillBuf has no valid data, it should be avoided to write data of RefillBuf to DS which is MCP2
     mp_release.dsWen := !req_acquirePerm
     mp_release.replTask := true.B
-    if (enableWeightReadOnce) {
-      // On a release task this marks a local-only refill, after a clean probe.
-      mp_release.matrixReadOnce.foreach(_ := isSilentEvict.get)
-    }
+    // On a release task this marks a local-only refill, after a clean probe.
+    mp_release.matrixReadOnce.foreach(_ := isSilentEvict.get)
     mp_release.cmoTask := cmo_cbo
     mp_release.wayMask := 0.U(cacheParams.ways.W)
     mp_release.reqSource := 0.U(MemReqSource.reqSourceBits.W)
@@ -580,22 +555,16 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     mp_release.txnID.get := io.id
     mp_release.homeNID.get := 0.U
     mp_release.dbID.get := 0.U 
-    if (enableWeightReadOnce) {
-      mp_release.chiOpcode.get := ParallelPriorityMux(Seq(
-        isSilentEvict.get     -> Evict, // local task encoding; never sent on CHI
-        isWriteBackFull       -> WriteBackFull,
-        isWriteEvictFull      -> WriteEvictFull,
-        isWriteEvictOrEvict   -> afterIssueEbOrElse(WriteEvictOrEvict, DontCare),
-        isEvict /* Default */ -> Evict
-      ))
-    } else {
-      mp_release.chiOpcode.get := ParallelPriorityMux(Seq(
-        isWriteBackFull       -> WriteBackFull,
-        isWriteEvictFull      -> WriteEvictFull,
-        isWriteEvictOrEvict   -> afterIssueEbOrElse(WriteEvictOrEvict, DontCare),
-        isEvict /* Default */ -> Evict
-      ))
-    }
+    // Silent eviction uses a local task encoding and is never sent on CHI.
+    mp_release.chiOpcode.get := ParallelPriorityMux(
+      isSilentEvict.map(_ -> Evict).toSeq ++
+        Seq(
+          isWriteBackFull       -> WriteBackFull,
+          isWriteEvictFull      -> WriteEvictFull,
+          isWriteEvictOrEvict   -> afterIssueEbOrElse(WriteEvictOrEvict, DontCare),
+          isEvict /* Default */ -> Evict
+        )
+    )
     mp_release.resp.get := 0.U // DontCare
     mp_release.fwdState.get := 0.U // DontCare
     mp_release.pCrdType.get := 0.U // DontCare // TODO: consider retry of WriteBackFull/Evict
@@ -891,13 +860,11 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       pfsrc = PfSource.fromMemReqSource(req.reqSource),
       accessed = req_putfull || req_acquire || req_get
     )
-    if (enableWeightReadOnce) {
-      mp_grant.meta.matrixReadOnce.foreach(_ := Mux(
-        gotGrantData,
-        readOnceSent.get,
-        dirResult.hit && meta.matrixReadOnce.getOrElse(false.B) && !req_acquire
-      ) && !req_putfull && !gotDirty && !probeDirty && !(dirResult.hit && meta.dirty))
-    }
+    mp_grant.meta.matrixReadOnce.foreach(_ := Mux(
+      gotGrantData,
+      readOnceSent.get,
+      dirResult.hit && meta.matrixReadOnce.getOrElse(false.B) && !req_acquire
+    ) && !req_putfull && !gotDirty && !probeDirty && !(dirResult.hit && meta.dirty))
     mp_grant.metaWen := !cmo_cbo && !denied
     mp_grant.tagWen := !cmo_cbo && !dirResult.hit && !denied
     mp_grant.dsWen := (req_putfull || gotGrantData || probeDirty && (req_get || req.aliasTask.getOrElse(false.B))) && !denied
@@ -1138,9 +1105,9 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
 
   /* ======== Task update ======== */
   when (io.tasks.txreq.fire) {
-    if (enableWeightReadOnce) {
+    readOnceSent.foreach { sent =>
       when (!release_valid2) {
-        readOnceSent.get := a_task.opcode === ReadOnce
+        sent := a_task.opcode === ReadOnce
       }
     }
     // *NOTICE: Two parts of CMO procedure (release, acquire) were all possible to be retried.
@@ -1176,8 +1143,8 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       req_released_likelyShared := mp_release.likelyshared.get
       state.s_release := true.B
       state.s_cbwrdata.get := isEvict
-      if (enableWeightReadOnce) {
-        when (isSilentEvict.get) {
+      isSilentEvict.foreach { silentEvict =>
+        when (silentEvict) {
           state.s_cbwrdata.get := true.B
         }
       }
@@ -1198,14 +1165,16 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     }
   }
 
-  if (enableWeightReadOnce) {
-    // Keep refill data and the way reserved until MainPipe commits the write.
-    when (io.silentEvictDone.get) {
+  // Keep refill data and the way reserved until MainPipe commits the write.
+  io.silentEvictDone.foreach { silentEvictDone =>
+    when (silentEvictDone) {
       state.w_releaseack := true.B
       meta.state := INVALID
     }
+  }
+  readOnceSent.foreach { sent =>
     XSPerfAccumulate("matrix_readonce_miss", io.tasks.txreq.fire &&
-      a_task.opcode === ReadOnce && !readOnceSent.get)
+      a_task.opcode === ReadOnce && !sent)
   }
 
   /*                      Handling response
@@ -1393,11 +1362,11 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   val silentEvictVictim = Option.when(enableWeightReadOnce)(
     !dirResult.hit && !cmo_cbo && replResp.meta.matrixReadOnce.getOrElse(false.B) && !replResp.meta.dirty
   )
-  if (enableWeightReadOnce) {
+  silentEvictVictim.foreach { victim =>
     // Count the committed no-client overwrite, or the deferred local refill,
     // once per victim. Replacer retries and stalled schedules are not events.
     XSPerfAccumulate("matrix_silent_evict",
-      io.replResp.valid && !replResp.retry && !state.w_replResp && silentEvictVictim.get &&
+      io.replResp.valid && !replResp.retry && !state.w_replResp && victim &&
         replResp.meta.state =/= INVALID && !replResp.meta.clients.orR ||
       io.silentEvictDone.get && req_valid && !state.w_releaseack)
   }
@@ -1529,8 +1498,8 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
 
   assert(!(c_resp.valid && !io.status.bits.w_c_resp))
   assert(!(rxrsp.valid && rxrsp.bits.chiOpcode.get =/= PCrdGrant && !io.status.bits.w_d_resp))
-  if (enableWeightReadOnce) {
-    assert(!(req_valid && req.matrixReadOnce.getOrElse(false.B) && req_putfull),
+  req.matrixReadOnce.foreach { matrixReadOnce =>
+    assert(!(req_valid && matrixReadOnce && req_putfull),
       "matrixReadOnce must not be attached to a write request")
   }
 

@@ -251,30 +251,25 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   val mshr_refill_s3 = mshr_accessackdata_s3 || mshr_putack_s3 || mshr_hintack_s3 || mshr_grant_s3 // needs refill to L2 DS
   val replResp_valid_hold = io.replResp.bits.validHold
   val retry = replResp_valid_hold && io.replResp.bits.retry
-  val need_repl = if (enableWeightReadOnce) {
-    // A clean immutable matrix line can be overwritten directly after the
-    // refill. Ordinary replacement still needs the old line in ReleaseBuffer
-    // so that MSHR can issue WriteBack/Evict as before.
-    val replRespSilentEvict = replResp_valid_hold && req_s3.replTask &&
-      io.replResp.bits.meta.matrixReadOnce.getOrElse(false.B) && !io.replResp.bits.meta.dirty &&
+  // A clean immutable matrix line can be overwritten directly after the
+  // refill. Ordinary replacement still needs the old line in ReleaseBuffer
+  // so that MSHR can issue WriteBack/Evict as before.
+  val replRespSilentEvict = io.replResp.bits.meta.matrixReadOnce.map { readOnce =>
+    readOnce && replResp_valid_hold && req_s3.replTask && !io.replResp.bits.meta.dirty &&
       !io.replResp.bits.meta.clients.orR
-    replResp_valid_hold && io.replResp.bits.meta.state =/= INVALID &&
-      req_s3.replTask && !replRespSilentEvict
-  } else {
-    replResp_valid_hold && io.replResp.bits.meta.state =/= INVALID && req_s3.replTask
   }
+  val need_repl_base = replResp_valid_hold && io.replResp.bits.meta.state =/= INVALID && req_s3.replTask
+  val need_repl = replRespSilentEvict.fold(need_repl_base)(silentEvict => need_repl_base && !silentEvict)
 
   /* ======== Interact with MSHR ======== */
   // *NOTICE: A Channel requests should be blocked by RequestBuffer when MSHR nestable,
   //          'nestable_*' must not be used here.
   val acquire_on_miss_s3 = req_acquire_s3 || req_prefetch_s3 || req_get_s3 || req_putfull_s3
-  val acquire_on_hit_s3 = if (enableWeightReadOnce) {
-    // ReadOnce copies have no RN entry below us. Any coherent Acquire, including
-    // NtoB, must register with the home before L2 can grant client permission.
-    metaOnHit_s3.state === BRANCH && req_needT_s3 && !req_prefetch_s3 ||
-      metaOnHit_s3.matrixReadOnce.getOrElse(false.B) && (req_acquire_s3 || req_putfull_s3)
-  } else {
-    metaOnHit_s3.state === BRANCH && req_needT_s3 && !req_prefetch_s3
+  val acquire_on_hit_normal = metaOnHit_s3.state === BRANCH && req_needT_s3 && !req_prefetch_s3
+  // ReadOnce copies have no RN entry below us. Any coherent Acquire, including
+  // NtoB, must register with the home before L2 can grant client permission.
+  val acquire_on_hit_s3 = metaOnHit_s3.matrixReadOnce.fold(acquire_on_hit_normal) { readOnce =>
+    acquire_on_hit_normal || readOnce && (req_acquire_s3 || req_putfull_s3)
   }
   val need_acquire_s3_a = req_s3.fromA && (Mux(
     dirResult_s3.hit,
@@ -294,18 +289,12 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     cmo_cbo_s3 && dirResult_s3.hit && metaOnHit_s3.matrixReadOnce.getOrElse(false.B) &&
       !metaOnHit_s3.dirty && !metaOnHit_has_clients_s3
   )
-  val need_release_s3_a = if (enableWeightReadOnce) {
-    dirResult_s3.hit && !cmoUntrackedClean_s3.get && (
-      req_cbo_clean_s3 && (!need_probe_s3_a && metaOnHit_s3.dirty) ||
-      req_cbo_flush_s3 && (isValid(metaOnHit_s3.state)) ||
-      req_cbo_inval_s3 && (isValid(metaOnHit_s3.state))
-    )
-  } else {
-    dirResult_s3.hit && (
-      req_cbo_clean_s3 && (!need_probe_s3_a && metaOnHit_s3.dirty) ||
-      req_cbo_flush_s3 && (isValid(metaOnHit_s3.state)) ||
-      req_cbo_inval_s3 && (isValid(metaOnHit_s3.state))
-    )
+  val cmo_release = req_cbo_clean_s3 && (!need_probe_s3_a && metaOnHit_s3.dirty) ||
+    req_cbo_flush_s3 && isValid(metaOnHit_s3.state) ||
+    req_cbo_inval_s3 && isValid(metaOnHit_s3.state)
+  val need_release_base = dirResult_s3.hit && cmo_release
+  val need_release_s3_a = cmoUntrackedClean_s3.fold(need_release_base) { untrackedClean =>
+    dirResult_s3.hit && !untrackedClean && cmo_release
   }
   val need_cmoresp_s3_a = cmo_cbo_s3
   val need_compack_s3_a = !cmo_cbo_s3
@@ -604,10 +593,9 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     )
   val metaW_valid_s3_c = sinkC_req_s3 && dirResult_s3.hit
   val metaW_valid_s3_mshr = mshr_req_s3 && req_s3.metaWen && !(mshr_refill_s3 && retry)
-  val metaW_valid_s3_cmo = if (enableWeightReadOnce) {
-    req_cbo_inval_s3 && dirResult_s3.hit || req_cbo_flush_s3 && cmoUntrackedClean_s3.get
-  } else {
-    req_cbo_inval_s3 && dirResult_s3.hit
+  val metaW_valid_s3_cmo_base = req_cbo_inval_s3 && dirResult_s3.hit
+  val metaW_valid_s3_cmo = cmoUntrackedClean_s3.fold(metaW_valid_s3_cmo_base) { untrackedClean =>
+    metaW_valid_s3_cmo_base || req_cbo_flush_s3 && untrackedClean
   }
   require(clientBits == 1)
 
@@ -684,15 +672,10 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
 
   /* ======== Interact with Channels (SourceD/TXREQ/TXRSP/TXDAT) ======== */
   val chnl_fire_s3 = d_s3.fire || txreq_s3.fire || txrsp_s3.fire || txdat_s3.fire
-  val req_drop_s3 = if (enableWeightReadOnce) {
-    !need_write_releaseBuf && (
-      !mshr_req_s3 && need_mshr_s3 || chnl_fire_s3
-    ) || mshr_refill_s3 && retry || mshr_silent_evict_s3.get
-  } else {
-    !need_write_releaseBuf && (
-      !mshr_req_s3 && need_mshr_s3 || chnl_fire_s3
-    ) || mshr_refill_s3 && retry
-  }
+  val req_drop_base = !need_write_releaseBuf && (
+    !mshr_req_s3 && need_mshr_s3 || chnl_fire_s3
+  ) || mshr_refill_s3 && retry
+  val req_drop_s3 = mshr_silent_evict_s3.fold(req_drop_base)(silentEvict => req_drop_base || silentEvict)
 
   val data_unready_s3 = hasData_s3 && !mshr_req_s3
   val data_unready_s3_tl = hasData_s3_tl && !mshr_req_s3
@@ -732,13 +715,11 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     req_s3.fromB && !need_mshr_s3_b && !txdat_s3_latch.B &&
       (doRespData && (!data_unready_s3 || req_s3.snpHitRelease && req_s3.snpHitReleaseWithData))
   )
-  val isTXREQ_s3 = if (enableWeightReadOnce) {
-    mshr_req_s3 && (mshr_writeBackFull_s3 || mshr_writeCleanFull_s3 ||
-      mshr_writeEvictFull_s3 || mshr_writeEvictOrEvict_s3 || mshr_evict_s3) && !mshr_silent_evict_s3.get
-  } else {
-    mshr_req_s3 && (mshr_writeBackFull_s3 || mshr_writeCleanFull_s3 ||
-      mshr_writeEvictFull_s3 || mshr_writeEvictOrEvict_s3 || mshr_evict_s3)
-  }
+  val isTXREQ_s3_base = mshr_req_s3 && (mshr_writeBackFull_s3 || mshr_writeCleanFull_s3 ||
+    mshr_writeEvictFull_s3 || mshr_writeEvictOrEvict_s3 || mshr_evict_s3)
+  val isTXREQ_s3 = mshr_silent_evict_s3.fold(isTXREQ_s3_base)(silentEvict =>
+    isTXREQ_s3_base && !silentEvict
+  )
 
   txreq_s3.valid := task_s3.valid && isTXREQ_s3
   txrsp_s3.valid := task_s3.valid && isTXRSP_s3
