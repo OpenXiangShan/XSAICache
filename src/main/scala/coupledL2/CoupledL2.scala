@@ -36,7 +36,7 @@ import utility.mbist.{MbistInterface, MbistPipeline}
 import utility.sram.{SramBroadcastBundle, SramHelper}
 import freechips.rocketchip.tilelink.TLArbiter
 import xscache.coupledL2.utils._
-import xscache.common.{BankBitsKey, EnableWeightReadOnce}
+import xscache.common.BankBitsKey
 import xscache.chi._
 
 trait HasCoupledL2Parameters {

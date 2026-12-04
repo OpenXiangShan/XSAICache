@@ -36,4 +36,3 @@ case class CacheParameters(
 }
 
 case object BankBitsKey extends Field[Int]
-case object EnableWeightReadOnce extends Field[Boolean](false)
