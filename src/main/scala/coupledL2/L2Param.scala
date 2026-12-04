@@ -162,16 +162,12 @@ case class L2Param(
   // both EnablePrivateClint and PrivateClintRange are from soc parameters.
   PrivateClintRange: Option[AddressSet] = None
 ) {
-  def fullReqKey(enableMatrix: Boolean, enableWeightReadOnce: Boolean = false): Seq[BundleKeyBase] = reqKey ++
-    (if (enableMatrix) {
-      if (enableWeightReadOnce) {
-        Seq(MatrixKey, AmeChannelKey, AmeIndexKey, MatrixReadOnceKey, MatrixPrefetchTagKey)
-      } else {
-        Seq(MatrixKey, AmeChannelKey, AmeIndexKey, MatrixPrefetchTagKey)
-      }
-    } else {
-      Nil
-    })
+  def fullReqKey(
+    enableMatrix: Boolean,
+    enableWeightReadOnce: Boolean = false
+  ): Seq[BundleKeyBase] = reqKey ++
+    (if (enableMatrix) Seq(MatrixKey, AmeChannelKey, AmeIndexKey, MatrixPrefetchTagKey) else Nil) ++
+    (if (enableMatrix && enableWeightReadOnce) Seq(MatrixReadOnceKey) else Nil)
   def toCacheParams: CacheParameters = CacheParameters(
     name = name,
     sets = sets,
