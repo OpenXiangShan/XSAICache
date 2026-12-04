@@ -38,7 +38,7 @@ class MetaEntry(implicit p: Parameters) extends L2Bundle {
   val prefetchSrc = if (hasPrefetchSrc) Some(UInt(PfSource.pfSourceBits.W)) else None // prefetch source
   // Filled by CHI ReadOnce: an immutable copy without downstream RN ownership.
   // This is transaction provenance, never just an incoming request hint.
-  val matrixReadOnce = Option.when(enableMatrix)(Bool())
+  val matrixReadOnce = Option.when(enableMatrix && enableWeightReadOnce)(Bool())
   val accessed = Bool()
   val tagErr = Bool() // ECC error from L1/L3; DataCheck for CHI
   val dataErr = Bool()

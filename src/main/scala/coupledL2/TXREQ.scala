@@ -80,5 +80,7 @@ class TXREQ(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   io.out.bits.tgtID := SAM(sam).lookup(io.out.bits.addr)
   io.out.bits.size := log2Ceil(blockBytes).U(SIZE_WIDTH.W) // TODO
   io.out.bits.addr := restoreAddressUInt(queue.io.deq.bits.addr, io.sliceId)
-  XSPerfAccumulate("txreq_readonce", io.out.fire && io.out.bits.opcode === ReadOnce)
+  if (enableWeightReadOnce) {
+    XSPerfAccumulate("txreq_readonce", io.out.fire && io.out.bits.opcode === ReadOnce)
+  }
 }

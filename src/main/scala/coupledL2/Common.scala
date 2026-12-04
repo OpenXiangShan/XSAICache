@@ -138,7 +138,7 @@ class TaskBundle(implicit p: Parameters) extends L2Bundle
   val ameIndex = Option.when(enableMatrix)(UInt(64.W))
   val matrixTask = Option.when(enableMatrix)(Bool())
   // Marks the matrix read side as immutable weight data.
-  val matrixReadOnce = Option.when(enableMatrix)(Bool())
+  val matrixReadOnce = Option.when(enableMatrix && enableWeightReadOnce)(Bool())
   val matrixPrefetchTag = Option.when(enableMatrix)(UInt(MatrixPrefetchTagCodec.width.W))
 
   // for TopDown Monitor (# TopDown)
