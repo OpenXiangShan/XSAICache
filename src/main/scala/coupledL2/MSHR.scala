@@ -429,28 +429,21 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       *  PrefetchRead         |  ReadNotSharedDirty
       *  PrefetchWrite        |  ReadUnique
       */
-    if (enableWeightReadOnce) {
-      oa.opcode := ParallelPriorityMux(Seq(
+    oa.opcode := ParallelPriorityMux(
+      Seq(
         release_valid2                                     -> req_released_chiOpcode,
         req_cboClean                                       -> CleanShared,
         req_cboFlush                                       -> CleanInvalid,
         req_cboInval                                       -> MakeInvalid,
-        (req_acquirePerm || req_putfull)                   -> MakeUnique,
-        req_readOnceMiss.get                               -> ReadOnce,
-        req_needT                                          -> ReadUnique,
-        req_needB /* Default */                            -> ReadNotSharedDirty
-      ))
-    } else {
-      oa.opcode := ParallelPriorityMux(Seq(
-        release_valid2                                     -> req_released_chiOpcode,
-        req_cboClean                                       -> CleanShared,
-        req_cboFlush                                       -> CleanInvalid,
-        req_cboInval                                       -> MakeInvalid,
-        (req_acquirePerm || req_putfull)                   -> MakeUnique,
-        req_needT                                          -> ReadUnique,
-        req_needB /* Default */                            -> ReadNotSharedDirty
-      ))
-    }
+        (req_acquirePerm || req_putfull)                   -> MakeUnique
+      ) ++
+        // Keep ReadOnce behind explicit overrides and ahead of read defaults.
+        req_readOnceMiss.map(_ -> ReadOnce) ++
+        Seq(
+          req_needT                                          -> ReadUnique,
+          req_needB /* Default */                            -> ReadNotSharedDirty
+        )
+    )
     oa.size := log2Ceil(blockBytes).U
     oa.addr := Cat(Mux(release_valid2, dirResult.tag, req.tag), req.set, 0.U(offsetBits.W))
     oa.ns := enableNS.B
