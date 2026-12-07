@@ -40,6 +40,7 @@ class MSHRCtl(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes
     /* interact with mainpipe */
     val fromMainPipe = new Bundle() {
       val mshr_alloc_s3 = Flipped(ValidIO(new MSHRRequest()))
+      val silentEvictDone_s3 = Option.when(enableWeightReadOnce)(Flipped(ValidIO(UInt(mshrBits.W))))
     }
     val toMainPipe = new Bundle() {
       val mshr_alloc_ptr = Output(UInt(mshrBits.W))
@@ -147,6 +148,10 @@ class MSHRCtl(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes
 
       m.io.replResp.valid := io.replResp.valid && io.replResp.bits.mshrId === i.U
       m.io.replResp.bits := io.replResp.bits
+      m.io.silentEvictDone.foreach { done =>
+        done := io.fromMainPipe.silentEvictDone_s3.get.valid &&
+          io.fromMainPipe.silentEvictDone_s3.get.bits === i.U
+      }
 
       io.msInfo(i) := m.io.msInfo
       m.io.nestedwb := io.nestedwb

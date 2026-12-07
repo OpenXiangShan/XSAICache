@@ -44,6 +44,7 @@ trait HasCoupledL2Parameters {
   def enableClockGate = p(EnableL2ClockGate)
   def cacheParams = p(L2ParamKey)
   def enableMatrix = p(EnableMatrix)
+  def enableWeightReadOnce = p(EnableWeightReadOnce)
   def PrivateClintRange = cacheParams.PrivateClintRange
 
   def XLEN = 64
@@ -301,7 +302,7 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
     beatBytes = 32,
     minLatency = 2,
     responseFields = cacheParams.respField,
-    requestKeys = cacheParams.fullReqKey(enableMatrix),
+    requestKeys = cacheParams.fullReqKey(enableMatrix, enableWeightReadOnce),
     endSinkId = idsAll * (1 << bankBits)
   )
   val managerNode = TLManagerNode(Seq(managerParameters))
@@ -329,7 +330,7 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
     beatBytes = 32,
     minLatency = 2,
     responseFields = cacheParams.respField,
-    requestKeys = cacheParams.fullReqKey(enableMatrix),
+    requestKeys = cacheParams.fullReqKey(enableMatrix, enableWeightReadOnce),
     endSinkId = idsAll
   )
 

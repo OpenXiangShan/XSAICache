@@ -36,6 +36,9 @@ class MetaEntry(implicit p: Parameters) extends L2Bundle {
   val alias = aliasBitsOpt.map(width => UInt(width.W)) // alias bits of client
   val prefetch = if (hasPrefetchBit) Some(Bool()) else None // whether block is prefetched
   val prefetchSrc = if (hasPrefetchSrc) Some(UInt(PfSource.pfSourceBits.W)) else None // prefetch source
+  // Filled by CHI ReadOnce: an immutable copy without downstream RN ownership.
+  // This is transaction provenance, never just an incoming request hint.
+  val matrixReadOnce = Option.when(enableMatrix && enableWeightReadOnce)(Bool())
   val accessed = Bool()
   val tagErr = Bool() // ECC error from L1/L3; DataCheck for CHI
   val dataErr = Bool()
@@ -52,7 +55,8 @@ object MetaEntry {
   }
   def apply(dirty: Bool, state: UInt, clients: UInt, alias: Option[UInt], prefetch: Bool = false.B,
             pfsrc: UInt = PfSource.NoWhere.id.U, accessed: Bool = false.B,
-            tagErr: Bool = false.B, dataErr: Bool = false.B
+            tagErr: Bool = false.B, dataErr: Bool = false.B,
+            matrixReadOnce: Bool = false.B
   )(implicit p: Parameters) = {
     val entry = Wire(new MetaEntry)
     entry.dirty := dirty
@@ -61,6 +65,7 @@ object MetaEntry {
     entry.alias.foreach(_ := alias.getOrElse(0.U))
     entry.prefetch.foreach(_ := prefetch)
     entry.prefetchSrc.foreach(_ := pfsrc)
+    entry.matrixReadOnce.foreach(_ := matrixReadOnce)
     entry.accessed := accessed
     entry.tagErr := tagErr
     entry.dataErr := dataErr
