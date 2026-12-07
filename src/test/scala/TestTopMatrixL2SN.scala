@@ -204,11 +204,12 @@ class TestTopMatrixL2SN(
     val testPrefetch = Option.when(prefetchReceiverEnable)(IO(Input(new Bundle {
       val valid = Bool()
       val address = UInt(64.W)
+      val pfSource = UInt(MemReqSource.reqSourceBits.W)
     })))
     prefetchSources.flatten.foreach { source =>
       source.bundle.addr_valid := testPrefetch.get.valid
       source.bundle.addr := testPrefetch.get.address
-      source.bundle.pf_source := MemReqSource.Prefetch2L2SMS.id.U
+      source.bundle.pf_source := testPrefetch.get.pfSource
       source.bundle.l2_pf_en := true.B
     }
 
