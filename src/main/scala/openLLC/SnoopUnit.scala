@@ -61,7 +61,8 @@ class SnoopUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   def sameAddr(a: Task, b: ResponseInfo): Bool = Cat(a.tag, a.set) === Cat(b.tag, b.set)
   def snpConflictMask(a: Task): UInt = VecInit(io.respInfo.map(s =>
     s.valid && a.replSnp && sameAddr(a, s.bits) && !s.bits.w_compack &&
-    (s.bits.opcode === ReadNotSharedDirty || s.bits.opcode === ReadUnique || s.bits.opcode === MakeUnique)
+    (s.bits.opcode === ReadOnce || s.bits.opcode === ReadNotSharedDirty ||
+      s.bits.opcode === ReadUnique || s.bits.opcode === MakeUnique)
   )).asUInt
   def snpConflict(a: Task): Bool = snpConflictMask(a).orR
 
