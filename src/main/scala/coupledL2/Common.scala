@@ -283,6 +283,7 @@ class MSHRInfo(implicit p: Parameters) extends L2Bundle with HasTLChannelBits {
 
   // to drop duplicate prefetch reqs
   val isAcqOrPrefetch = Bool()
+  val isMatrixReadGet = Bool()
   val isPrefetch = Bool()
   // True when the original request is an A-channel Put.
   // We need this field to suppress resp data in TL-RefillUnit or in CHI-RXDAT when future PutPartialData is supported.

@@ -283,6 +283,15 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
     matrix.io.enable := matrixEnable
     matrix.io.enableBOnA := matrixBOnAEnable
     matrix.io.enableCOnB := matrixCOnBEnable
+    val matrixAOnComputeEnable = Constantin.createRecord(
+      s"l2_matrix_a_on_compute_enable${cacheParams.hartId}",
+      initValue = 1
+    ).orR
+    matrix.io.enableAOnCompute := matrixAOnComputeEnable
+    matrix.io.enableAEarly := Constantin.createRecord(
+      s"l2_matrix_a_early_enable${cacheParams.hartId}", initValue = 1).orR
+    matrix.io.selectReadyBank := Constantin.createRecord(
+      s"l2_matrix_ready_bank_select${cacheParams.hartId}", initValue = 1).orR
     matrix.io.control := io.matrixPrefetch.get
     for (i <- 0 until banks) {
       matrix.io.demand(i).valid := io.train(i).fire &&
@@ -295,8 +304,43 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
 
   val train = Wire(DecoupledIO(new PrefetchTrain))
   val resp = Wire(DecoupledIO(new PrefetchResp))
-  fastArb(io.train, train, Some("prefetch_train"))
+  // Keep matrix events available to the dedicated engine above while the
+  // ordinary algorithms see exactly the CPU-side training stream. Filter
+  // before arbitration so matrix events cannot win ordinary training slots.
+  val ordinaryTrain = Wire(Vec(banks, DecoupledIO(new PrefetchTrain)))
+  val matrixTrain = VecInit(io.train.map { event =>
+    event.bits.reqsource === MemReqSource.MatrixRead.id.U ||
+      event.bits.reqsource === MemReqSource.MatrixWrite.id.U ||
+      MatrixPrefetchTagCodec.valid(
+        event.bits.matrixPrefetchTag.getOrElse(0.U(MatrixPrefetchTagCodec.width.W))
+      )
+  })
+  for (i <- 0 until banks) {
+    ordinaryTrain(i).bits := io.train(i).bits
+    ordinaryTrain(i).valid := io.train(i).valid && !matrixTrain(i)
+    io.train(i).ready := Mux(matrixTrain(i), true.B, ordinaryTrain(i).ready)
+  }
+  fastArb(ordinaryTrain, train, Some("prefetch_train"))
   fastArb(io.resp, resp, Some("prefetch_resp"))
+
+  val ordinaryAcceptedMatrix = train.fire && (
+    train.bits.reqsource === MemReqSource.MatrixRead.id.U ||
+      train.bits.reqsource === MemReqSource.MatrixWrite.id.U ||
+      MatrixPrefetchTagCodec.valid(
+        train.bits.matrixPrefetchTag.getOrElse(0.U(MatrixPrefetchTagCodec.width.W))
+      )
+  )
+  assert(!ordinaryAcceptedMatrix, "Ordinary prefetcher accepted matrix training")
+  XSPerfAccumulate("ordinary_train_matrix_accepted", ordinaryAcceptedMatrix)
+  XSPerfAccumulate("ordinary_train_matrix_filtered", PopCount((0 until banks).map { i =>
+    io.train(i).fire && matrixTrain(i)
+  }))
+  XSPerfAccumulate("ordinary_train_nonmatrix_accepted", train.fire && !ordinaryAcceptedMatrix)
+  XSPerfAccumulate("matrix_tagged_train_observed", PopCount(io.train.map { event =>
+    event.fire && MatrixPrefetchTagCodec.valid(
+      event.bits.matrixPrefetchTag.getOrElse(0.U(MatrixPrefetchTagCodec.width.W))
+    )
+  }))
 
   // The matrix-guided engine observes the per-bank train inputs directly and
   // does not need a TLB or response consumer.  When it is the only selected
@@ -393,12 +437,7 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   // Legacy speculative prefetchers retain their overwrite behavior.
   val matrixQueue = matrixPf.map { _ =>
     Seq.tabulate(banks) { _ =>
-      Module(new Queue(
-        gen = new PrefetchReq,
-        entries = matrixInflightEntries,
-        pipe = false,
-        flow = true
-      ))
+      Module(new MatrixPrefetchQueue(matrixInflightEntries))
     }
   }
   val pipe = Seq.tabulate(banks) { _ => Module(new Pipeline(new PrefetchReq, 1)) }
@@ -419,7 +458,14 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
     matrixQueue match {
       case Some(queues) =>
         queues(i).io.enq.valid := select(i)(matrix_idx)
-        queues(i).io.enq.bits := reqsBits(matrix_idx)
+        queues(i).io.enq.bits.req := reqsBits(matrix_idx)
+        queues(i).io.enq.bits.targetTag := matrixPf.get.io.reqTargetTag
+        // Training acknowledges an actual Matrix read at the L2 directory.
+        // Only the same line of the same target task cancels a queued request.
+        queues(i).io.cancelEnable := Constantin.createRecord(
+          s"l2_matrix_cancel_read_prefetch${cacheParams.hartId}", initValue = 1).orR
+        queues(i).io.cancel.valid := io.train(i).fire
+        queues(i).io.cancel.bits := io.train(i).bits
         val queueArb = Module(new RRArbiter(new PrefetchReq, 2))
         queueArb.io.in(0) <> pftQueue(i).io.deq
         queueArb.io.in(1) <> queues(i).io.deq
@@ -463,6 +509,7 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
     XSPerfAccumulate("matrix_prefetch_queue_enq", PopCount(queues.map(_.io.enq.fire)))
     XSPerfAccumulate("matrix_prefetch_queue_deq", PopCount(queues.map(_.io.deq.fire)))
     XSPerfAccumulate("matrix_prefetch_queue_full", PopCount(queues.map(_.io.count === matrixInflightEntries.U)))
+    XSPerfAccumulate("matrix_prefetch_queue_cancelled", PopCount(queues.map(_.io.dropped)))
     for ((queue, i) <- queues.zipWithIndex) {
       XSPerfAccumulate(s"matrix_prefetch_queue_enq_bank$i", queue.io.enq.fire)
       XSPerfAccumulate(s"matrix_prefetch_queue_deq_bank$i", queue.io.deq.fire)
