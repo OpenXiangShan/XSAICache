@@ -181,8 +181,12 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
 
   def prefetchBlocked(task: TaskBundle): Bool = task.fromA && task.opcode === Hint && pfThrottleByMSHR
 
-  val cancelMatrixReadPrefetch = Constantin.createRecord(
-    s"l2_matrix_cancel_read_prefetch${cacheParams.hartId}", initValue = 1).orR
+  // Only configurations with a matrix prefetcher need its cancellation control.
+  val cancelMatrixReadPrefetch = if (hasMatrixPrefetcher) {
+    Constantin.createRecord(s"l2_matrix_cancel_read_prefetch${cacheParams.hartId}", initValue = 1).orR
+  } else {
+    false.B
+  }
   val isMatrixReadPrefetch = in.fromA && in.opcode === Hint && in.reqSource === PfSource.matrixMemReqSource.id.U &&
     in.param === freechips.rocketchip.tilelink.TLHints.PREFETCH_READ
   def overtakenMatrixPrefetch(task: TaskBundle): Bool =
