@@ -1372,6 +1372,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   io.msInfo.bits.meta.dirty := meta.dirty
   io.msInfo.bits.willFree := will_free
   io.msInfo.bits.isAcqOrPrefetch := req_acquire || req_prefetch
+  io.msInfo.bits.isMatrixReadGet := req.fromA && req_get && req.reqSource === MemReqSource.MatrixRead.id.U
   io.msInfo.bits.isPrefetch := req_prefetch
   io.msInfo.bits.isPut := req_putfull
   io.msInfo.bits.param := req.param

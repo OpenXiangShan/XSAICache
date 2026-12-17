@@ -123,8 +123,9 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
     conflictMask(a) & VecInit(io.mshrInfo.map(_.bits.fromA)).asUInt
 
   def latePrefetch(a: TaskBundle): (Bool, UInt) = {
-    val isDemandRead = (a.opcode === AcquireBlock || a.opcode === AcquirePerm) ||
-      (a.opcode === Get && a.reqSource === MemReqSource.MatrixRead.id.U)
+    // we count Put as Read here, just to reuse previous logic
+    val isDemandRead = !MemReqSource.isL1Prefetch(a.reqSource) &&
+      (a.opcode === AcquireBlock || a.opcode === AcquirePerm || a.opcode === Get || a.opcode === PutFullData)
     val matchVec = VecInit(io.mshrInfo.map(s =>
     s.valid && s.bits.isPrefetch && sameAddr(a, s.bits) && !s.bits.willFree &&
       a.fromA && isDemandRead
@@ -181,8 +182,24 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
 
   def prefetchBlocked(task: TaskBundle): Bool = task.fromA && task.opcode === Hint && pfThrottleByMSHR
 
+  // Only configurations with a matrix prefetcher need its cancellation control.
+  val cancelMatrixReadPrefetch = if (hasMatrixPrefetcher) {
+    Constantin.createRecord(s"l2_matrix_cancel_read_prefetch${cacheParams.hartId}", initValue = 1).orR
+  } else {
+    false.B
+  }
+  val isMatrixReadPrefetch = in.fromA && in.opcode === Hint && in.reqSource === PfSource.matrixMemReqSource.id.U &&
+    in.param === freechips.rocketchip.tilelink.TLHints.PREFETCH_READ
+  def overtakenMatrixPrefetch(task: TaskBundle): Bool =
+    cancelMatrixReadPrefetch && task.fromA && task.opcode === Hint &&
+      task.reqSource === PfSource.matrixMemReqSource.id.U &&
+      task.param === freechips.rocketchip.tilelink.TLHints.PREFETCH_READ &&
+      io.mshrInfo.map(s => s.valid && s.bits.isMatrixReadGet && sameAddr(task, s.bits)).reduce(_ || _)
+  val matrixGetDup = overtakenMatrixPrefetch(in)
+  val queuedMatrixGetDup = VecInit(buffer.map(e => e.valid && overtakenMatrixPrefetch(e.task)))
+
   // flow not allowed when full, or entries might starve
-  val canFlow = flow.B && !full && !conflict(in) && !chosenQValid && !Cat(io.mainPipeBlock).orR && !noFreeWay(in) && !prefetchBlocked(in)
+  val canFlow = flow.B && !full && !conflict(in) && !chosenQValid && !Cat(io.mainPipeBlock).orR && !noFreeWay(in) && !prefetchBlocked(in) && !matrixGetDup
   val doFlow  = canFlow && io.out.ready
 
   //  val depMask    = buffer.map(e => e.valid && sameAddr(io.in.bits, e.task))
@@ -190,7 +207,9 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
   val isPrefetch = in.fromA && in.opcode === Hint
   val dupMask    = VecInit(
     io.mshrInfo.map(s =>
-      s.valid && s.bits.isAcqOrPrefetch && sameAddr(in, s.bits)) ++
+      s.valid && (s.bits.isAcqOrPrefetch ||
+        (cancelMatrixReadPrefetch && isMatrixReadPrefetch && s.bits.isMatrixReadGet)) &&
+        sameAddr(in, s.bits)) ++
     buffer.map(e =>
       e.valid && sameAddr(in, e.task)
     )
@@ -213,6 +232,7 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
 
   /* ======== Alloc ======== */
   io.in.ready   := !prefetchBlocked(in) && (!full || doFlow) || mergeA || dup
+  XSPerfAccumulate("matrix_prefetch_drop_inflight_get", io.in.fire && matrixGetDup)
 
   val insertOH = MaskToOH(buffer.map(!_.valid))
   val alloc = !full && io.in.valid && !prefetchBlocked(in) && !doFlow && !dup && !mergeA
@@ -238,9 +258,9 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
   }
 
   /* ======== Issue ======== */
-  issueArb.io.in zip buffer foreach {
-    case(in, e) =>
-      in.valid := e.valid && e.rdy && !prefetchBlocked(e.task)
+  issueArb.io.in.zip(buffer).zipWithIndex.foreach {
+    case ((in, e), i) =>
+      in.valid := e.valid && e.rdy && !prefetchBlocked(e.task) && !queuedMatrixGetDup(i)
       in.bits  := e
   }
 
@@ -301,7 +321,8 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
 //  val cancel = (canFlow && sameSet(chosenQ.io.deq.bits.bits.task, io.in.bits)) || !buffer(chosenQ.io.deq.bits.id).rdy
   // Throttling is checked before a prefetch enters chosenQ. Once selected, only a
   // readiness change may cancel it; otherwise a one-cycle throttle window can livelock.
-  val cancel = !Mux1H(chosenQ.io.deq.bits.idOH, buffer.map(_.rdy))
+  val cancel = !Mux1H(chosenQ.io.deq.bits.idOH, buffer.map(e => e.valid && e.rdy)) ||
+    (chosenQ.io.deq.bits.idOH & queuedMatrixGetDup.asUInt).orR
 
   chosenQ.io.deq.ready := io.out.ready || cancel
   io.out.valid := chosenQValid && !cancel || io.in.valid && canFlow
@@ -316,6 +337,10 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
         e.valid := false.B
       }
   }
+  buffer.zipWithIndex.foreach { case (entry, i) =>
+    when(queuedMatrixGetDup(i)) { entry.valid := false.B }
+  }
+  XSPerfAccumulate("matrix_prefetch_drop_queued_get", PopCount(queuedMatrixGetDup))
 
   // for Dir to choose a free way
   io.out.bits.wayMask := Fill(cacheParams.ways, 1.U(1.W))

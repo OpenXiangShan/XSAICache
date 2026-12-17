@@ -19,6 +19,7 @@ package xscache.coupledL2
 import org.chipsalliance.cde.config.Parameters
 import chisel3._
 import chisel3.util._
+import freechips.rocketchip.tilelink.TLMessages._
 import xscache.coupledL2.prefetch.PfSource
 import xscache.coupledL2.utils._
 import utility._
@@ -121,6 +122,20 @@ class TopDownMonitor()(implicit p: Parameters) extends L2Module {
   /* ====== MISC ======
    * Some performance counters need to be aggregated among slices. For convenience, they are defined here
    */
+  def isAcquire(r: DirResult): Bool =
+    r.replacerInfo.opcode === AcquireBlock || r.replacerInfo.opcode === AcquirePerm
+  def isDemandWrite(r: DirResult): Bool = {
+    val src = r.replacerInfo.reqSource
+    r.replacerInfo.opcode === PutFullData || r.replacerInfo.opcode === PutPartialData ||
+      (isAcquire(r) && (src === MemReqSource.CPUStoreData.id.U || src === MemReqSource.CPUAtomicData.id.U))
+  }
+  def isDemandLoad(r: DirResult): Bool =
+    !MemReqSource.isL1Prefetch(r.replacerInfo.reqSource) && !isDemandWrite(r) &&
+      (r.replacerInfo.opcode === Get || isAcquire(r))
+
+  XSPerfAccumulate("layer0_l2_read_miss", PopCount(dirResultMatchVec(r => isDemandLoad(r) && !r.hit)))
+  XSPerfAccumulate("layer0_l2_write_miss", PopCount(dirResultMatchVec(r => isDemandWrite(r) && !r.hit)))
+
   val pfTypes: Seq[(String, UInt => Bool, UInt => Bool)] = Seq(
     ("BOP", (x: UInt) => x === MemReqSource.Prefetch2L2BOP.id.U, (y: UInt) => y === PfSource.BOP.id.U),
     ("PBOP", (x: UInt) => x === MemReqSource.Prefetch2L2PBOP.id.U, (y: UInt) => y === PfSource.PBOP.id.U),
@@ -142,20 +157,20 @@ class TopDownMonitor()(implicit p: Parameters) extends L2Module {
 
   // sent/useful vector
   val l2pfSentVec = pfTypes.map { case (_, reqSrcCheck, _) => io.pfSent.map(r => r.valid && reqSrcCheck(r.bits)) }
-  val l2pfSentToPipeVec = pfTypes.map { case (_, reqSrcCheck, _) => dirResultMatchVec(r => reqSrcCheck(r.replacerInfo.reqSource)) }
+  val l2pfSentToPipeVec = pfTypes.map { case (_, reqSrcCheck, _) => dirResultMatchVec(r => r.replacerInfo.opcode === Hint && reqSrcCheck(r.replacerInfo.reqSource)) }
   val l2hitPfInCacheVec = pfTypes.map { case (_, _, pfSrcCheck) =>
-    dirResultMatchVec(r => isDemandRead(r.replacerInfo.reqSource) && r.hit &&
+    dirResultMatchVec(r => (isDemandLoad(r) || isDemandWrite(r)) && r.hit &&
       r.meta.prefetch.getOrElse(false.B) && pfSrcCheck(r.meta.prefetchSrc.getOrElse(PfSource.NoWhere.id.U)))
   }
   val l2hitPfInMSHRVec = pfTypes.map { case (_, reqSrcCheck, _) =>
     io.pfStatInMSHR.map(r => r.hitPf && reqSrcCheck(r.hitPfReqSrc))
   }
   val l2pfLateInCache = pfTypes.map { case (_, reqSrcCheck, _) =>
-    dirResultMatchVec(r => r.hit && reqSrcCheck(r.replacerInfo.reqSource))
+    dirResultMatchVec(r => r.replacerInfo.opcode === Hint && r.hit && reqSrcCheck(r.replacerInfo.reqSource))
   }
   val l2pfLateInCacheHitSrc = pfTypes.map { case (_, reqSrcCheck, _) =>
     lateHitTypes.map { case (_, _, hitPfSrcCheck) =>
-      dirResultMatchVec(r => r.hit && reqSrcCheck(r.replacerInfo.reqSource) &&
+      dirResultMatchVec(r => r.replacerInfo.opcode === Hint && r.hit && reqSrcCheck(r.replacerInfo.reqSource) &&
         hitPfSrcCheck(r.meta.prefetchSrc.getOrElse(PfSource.NoWhere.id.U)))
     }
   }

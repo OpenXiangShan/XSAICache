@@ -66,6 +66,8 @@ class MatrixPrefetchControl extends Bundle {
   val retire = Valid(UInt(MatrixPrefetchTagCodec.width.W))
   val cStoreStart = Valid(UInt(MatrixPrefetchTagCodec.width.W))
   val cStoreEnd = Valid(UInt(MatrixPrefetchTagCodec.width.W))
+  // Level-valid while an MMA executes; bits identify its task sequence.
+  val compute = Valid(UInt(MatrixPrefetchTagCodec.taskIdWidth.W))
 }
 
 private[prefetch] object FullPriorityOneHot {
@@ -175,11 +177,16 @@ class MatrixGuidedPrefetcher(implicit p: Parameters) extends PrefetchModule {
     val enable = Input(Bool())
     val enableBOnA = Input(Bool())
     val enableCOnB = Input(Bool())
+    val enableAOnCompute = Input(Bool())
+    val enableAEarly = Input(Bool())
+    val selectReadyBank = Input(Bool())
     val control = Input(new MatrixPrefetchControl)
     val demand = Input(Vec(banks, Valid(new PrefetchTrain)))
     val bankReady = Input(Vec(banks, Bool()))
     val bankBestEffortReady = Input(Vec(banks, Bool()))
     val req = DecoupledIO(new PrefetchReq)
+    // Identity of a real queued load, used only to cancel its queued prefetches.
+    val reqTargetTag = Output(UInt(MatrixPrefetchTagCodec.width.W))
   })
 
   val entryValid = RegInit(VecInit(Seq.fill(entries)(false.B)))
@@ -401,19 +408,46 @@ class MatrixGuidedPrefetcher(implicit p: Parameters) extends PrefetchModule {
     !io.enable || !io.enableBOnA || selectedBDesc.transpose || !selectedBHasNext ||
       bOnASeen || bOnALookaheadEnqFire
   )
+  // Pairing is speculative. Software may reuse B across several A loads,
+  // so an A+1 B descriptor is not guaranteed to arrive for every A.
+  val pairTrackingEnabled = io.enable && io.enableBOnA
+  val retireTask = MatrixPrefetchTagCodec.taskId(io.control.retire.bits)
+  val retireTagValid = io.control.retire.valid &&
+    MatrixPrefetchTagCodec.valid(io.control.retire.bits)
+  val retireIsA = retireTagValid &&
+    MatrixPrefetchTagCodec.stream(io.control.retire.bits) === MatrixPrefetchStream.a
+  val retireIsB = retireTagValid &&
+    MatrixPrefetchTagCodec.stream(io.control.retire.bits) === MatrixPrefetchStream.b
+  val retiringA = VecInit((0 until bOnAPairEntries).map { i =>
+    retireIsA && aWaitingForBTask(i) === retireTask
+  })
+  val retiringB = VecInit((0 until bOnAPairEntries).map { i =>
+    retireIsB && bPairDesc(i).taskId === retireTask
+  })
+  for (i <- 0 until bOnAPairEntries) {
+    when(!pairTrackingEnabled || retiringA(i)) {
+      aWaitingForBValid(i) := false.B
+    }
+    when(!pairTrackingEnabled || retiringB(i)) {
+      bPairValid(i) := false.B
+    }
+  }
+
   when(consumeBOnAPair) {
     aWaitingForBValid(pairAIdx) := false.B
     bPairValid(pairBIdx) := false.B
   }
 
-  when(activateIsA) {
-    assert(!aWaitingForBValid(activateAIdx) || consumeBOnAPair && pairAIdx === activateAIdx,
+  when(pairTrackingEnabled && activateIsA) {
+    assert(!aWaitingForBValid(activateAIdx) || retiringA(activateAIdx) ||
+      consumeBOnAPair && pairAIdx === activateAIdx,
       "Matrix A activation waiting-table task-ID alias")
     aWaitingForBValid(activateAIdx) := true.B
     aWaitingForBTask(activateAIdx) := activateATaskId
   }
-  when(allocIsB) {
-    assert(!bPairValid(bAllocIdx) || consumeBOnAPair && pairBIdx === bAllocIdx,
+  when(pairTrackingEnabled && allocIsB) {
+    assert(!bPairValid(bAllocIdx) || retiringB(bAllocIdx) ||
+      consumeBOnAPair && pairBIdx === bAllocIdx,
       "Matrix B descriptor pairing-table task-ID alias")
     bPairValid(bAllocIdx) := true.B
     bPairDesc(bAllocIdx) := io.control.allocate.bits
@@ -477,8 +511,9 @@ class MatrixGuidedPrefetcher(implicit p: Parameters) extends PrefetchModule {
   val sameLookaheadSource = lastLookaheadSourceValid &&
     aSpanBase >= lastLookaheadSourceBase && aSpanEnd <= lastLookaheadSourceEnd
 
-  val cStoreLookaheadCandidate = io.enable && io.control.cStoreStart.valid &&
+  val cStoreLookaheadCandidate = io.enable && !io.enableAOnCompute && io.control.cStoreStart.valid &&
     aSpanValid && !aSpanDesc.transpose && fullARowBytes =/= 0.U &&
+    fullARowBytes <= aSpanDesc.outerStride && !cStoreLookaheadPending &&
     !cStoreLookaheadHitsKnownB && !sameLookaheadSource &&
     (!lastLookaheadABaseValid || lastLookaheadABase =/= nextAFullBase)
 
@@ -666,41 +701,53 @@ class MatrixGuidedPrefetcher(implicit p: Parameters) extends PrefetchModule {
     }
   }
 
-  val eligible = VecInit((0 until entries).map { i =>
-    // A descriptor is available at decode/allocation time.  Consume only A
-    // tasks younger than the active C store, so requests are issued inside the
-    // store phase and target the following segment rather than the current A.
-    cStoreActive && entryValid(i) && !retireMatch(i) &&
+  val futureA = VecInit((0 until entries).map { i =>
+      entryValid(i) && !entryActive(i) && !retireMatch(i) &&
       descs(i).stream === MatrixPrefetchStream.a &&
-      isYoungerTask(descs(i).taskId, cStoreTaskId) &&
-      addressGenerators(i).io.valid
+      !(io.control.activate.valid && tagMatches(io.control.activate.bits, descs(i)))
   })
-  val taskDistance = VecInit((0 until entries).map(i => descs(i).taskId - cStoreTaskId))
-  val selectOH = Wire(Vec(entries, Bool()))
-  for (i <- 0 until entries) {
-    val outranked = VecInit((0 until entries).map { j =>
-      eligible(j) && (
-        taskDistance(j) < taskDistance(i) ||
-          (taskDistance(j) === taskDistance(i) && (j < i).B)
-      )
+  // Count all future loads, including those already fully prefetched. Otherwise
+  // finishing a walk would silently extend the lookahead beyond two loads.
+  val futureARank = VecInit((0 until entries).map { i =>
+    PopCount((0 until entries).map { j =>
+      futureA(j) && isYoungerTask(descs(i).taskId, descs(j).taskId)
     })
-    selectOH(i) := eligible(i) && !outranked.asUInt.orR
-  }
-  val selectIdx = OHToUInt(selectOH)
-  val selectedAddr = VecInit(addressGenerators.map(_.io.address))(selectIdx)(fullAddressBits - 1, 0)
-  val descriptorEligible = eligible.asUInt.orR
-
+  })
   private def targetBankReady(address: UInt): Bool =
     (0 until banks).map { i =>
       bank_eq(address >> offsetBits, i, bankBits) && io.bankReady(i)
     }.reduce(_ || _)
+
+  val eligible = VecInit((0 until entries).map { i =>
+    val trigger = Mux(io.enableAEarly, futureARank(i) < 2.U,
+      io.control.compute.valid && isYoungerTask(descs(i).taskId, io.control.compute.bits))
+    io.enableAOnCompute && futureA(i) && trigger && addressGenerators(i).io.valid
+  })
+  val readyEligible = VecInit((0 until entries).map { i =>
+    eligible(i) && (!io.selectReadyBank || targetBankReady(addressGenerators(i).io.address))
+  })
+  val taskDistance = VecInit((0 until entries).map(i => descs(i).taskId - io.control.compute.bits))
+  val selectOH = Wire(Vec(entries, Bool()))
+  for (i <- 0 until entries) {
+    val outranked = VecInit((0 until entries).map { j =>
+      readyEligible(j) && (
+        isYoungerTask(descs(i).taskId, descs(j).taskId) ||
+          (taskDistance(j) === taskDistance(i) && (j < i).B)
+      )
+    })
+    selectOH(i) := readyEligible(i) && !outranked.asUInt.orR
+  }
+  val selectIdx = OHToUInt(selectOH)
+  val selectedAddr = VecInit(addressGenerators.map(_.io.address))(selectIdx)(fullAddressBits - 1, 0)
+  val descriptorEligible = readyEligible.asUInt.orR
 
   private def targetBankBestEffortReady(address: UInt): Bool =
     (0 until banks).map { i =>
       bank_eq(address >> offsetBits, i, bankBits) && io.bankBestEffortReady(i)
     }.reduce(_ || _)
 
-  val cStoreLookaheadEligible = cStoreActive && cStoreLookaheadActive &&
+  val computeALookaheadEligible = descriptorEligible && targetBankReady(selectedAddr)
+  val cStoreLookaheadEligible = !io.enableAOnCompute && cStoreActive && cStoreLookaheadActive &&
     cStoreLookaheadGenerator.io.valid && targetBankReady(cStoreLookaheadGenerator.io.address)
   val bOnALookaheadBankReady = VecInit((0 until bOnAWalkers).map { i =>
     targetBankReady(bOnALookaheadGenerators(i).io.address)
@@ -729,18 +776,20 @@ class MatrixGuidedPrefetcher(implicit p: Parameters) extends PrefetchModule {
   // A descriptors) in the same store window.  C-store mode therefore emits
   // only the single next-A lookahead stream.
   val useCStoreLookahead = cStoreLookaheadEligible
+  val useComputeALookahead = computeALookaheadEligible
   // Preserve the existing C-store -> next-A policy as the higher-priority
   // stream when its target bank is ready. B-on-A can use a different ready
   // bank instead of waiting behind a blocked A or B address.
   // C-on-B gets at most one reserved slot in eight cycles and only when its
   // target queue is below the best-effort watermark. B uses all other slots.
-  val useCOnBLookahead = !useCStoreLookahead && cOnBLookaheadEligible
-  val useBOnALookahead = !useCStoreLookahead && !useCOnBLookahead && bOnALookaheadEligible
-  val requestEligible = useCStoreLookahead || useCOnBLookahead || useBOnALookahead
+  val useCOnBLookahead = !useComputeALookahead && !useCStoreLookahead && cOnBLookaheadEligible
+  val useBOnALookahead = !useComputeALookahead && !useCStoreLookahead && !useCOnBLookahead && bOnALookaheadEligible
+  val requestEligible = useComputeALookahead || useCStoreLookahead || useCOnBLookahead || useBOnALookahead
   val requestAddr = Mux(
     useCStoreLookahead,
     cStoreLookaheadGenerator.io.address,
-    Mux(useCOnBLookahead, cOnBLookaheadGenerator.io.address, bOnASelectedAddress)
+    Mux(useComputeALookahead, selectedAddr,
+      Mux(useCOnBLookahead, cOnBLookaheadGenerator.io.address, bOnASelectedAddress))
   )(fullAddressBits - 1, 0)
   val (requestTag, requestSet, _) = parseFullAddress(requestAddr)
 
@@ -756,10 +805,23 @@ class MatrixGuidedPrefetcher(implicit p: Parameters) extends PrefetchModule {
   io.req.bits.needT := false.B
   io.req.bits.source := 0.U
   io.req.bits.pfSource := PfSource.matrixMemReqSource.id.U
+  io.reqTargetTag := MatrixPrefetchTagCodec.encode(
+    useComputeALookahead, MatrixPrefetchStream.a, descs(selectIdx).taskId)
   bOnALookaheadArb.io.out.ready := io.enable && useBOnALookahead && io.req.ready
 
   when(io.req.fire) {
-    when(useCStoreLookahead) {
+    when(useComputeALookahead) {
+      for (i <- 0 until entries) {
+        when(selectOH(i)) {
+          addressGenerators(i).io.step := true.B
+          issuedCount(i) := issuedCount(i) + 1.U
+        }
+      }
+      assert((io.enableAEarly || io.control.compute.valid) && futureA(selectIdx),
+        "A descriptor prefetch must precede its demand activation")
+      assert(!io.enableAEarly || futureARank(selectIdx) < 2.U,
+        "Early A prefetch exceeded the nearest two future loads")
+    }.elsewhen(useCStoreLookahead) {
       cStoreLookaheadGenerator.io.step := true.B
       cStoreLookaheadIssued := cStoreLookaheadIssued + 1.U
     }.elsewhen(useCOnBLookahead) {
@@ -776,6 +838,17 @@ class MatrixGuidedPrefetcher(implicit p: Parameters) extends PrefetchModule {
   }
 
   XSPerfAccumulate("matrix_prefetch_desc_allocate", io.control.allocate.valid)
+  XSPerfAccumulate("matrix_prefetch_compute_active_cycles", io.control.compute.valid)
+  XSPerfAccumulate("matrix_prefetch_a_on_compute_eligible", computeALookaheadEligible)
+  XSPerfAccumulate("matrix_prefetch_a_on_compute_req",
+    io.req.fire && useComputeALookahead && io.control.compute.valid)
+  XSPerfAccumulate("matrix_prefetch_a_descriptor_req", io.req.fire && useComputeALookahead)
+  XSPerfAccumulate("matrix_prefetch_a_early_req", io.req.fire && useComputeALookahead && io.enableAEarly)
+  XSPerfAccumulate("matrix_prefetch_a_outside_compute_req",
+    io.req.fire && useComputeALookahead && !io.control.compute.valid)
+  XSPerfAccumulate("matrix_prefetch_a_all_banks_blocked",
+    eligible.asUInt.orR && !VecInit((0 until entries).map(i =>
+      eligible(i) && targetBankReady(addressGenerators(i).io.address))).asUInt.orR)
   XSPerfAccumulate("matrix_prefetch_desc_activate", io.control.activate.valid)
   XSPerfAccumulate("matrix_prefetch_desc_retire", io.control.retire.valid)
   XSPerfAccumulate("matrix_prefetch_cstore_start", io.control.cStoreStart.valid)
