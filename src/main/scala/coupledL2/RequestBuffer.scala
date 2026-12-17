@@ -123,6 +123,7 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
     conflictMask(a) & VecInit(io.mshrInfo.map(_.bits.fromA)).asUInt
 
   def latePrefetch(a: TaskBundle): (Bool, UInt) = {
+    // we count Put as Read here, just to reuse previous logic
     val isDemandRead = !MemReqSource.isL1Prefetch(a.reqSource) &&
       (a.opcode === AcquireBlock || a.opcode === AcquirePerm || a.opcode === Get || a.opcode === PutFullData)
     val matchVec = VecInit(io.mshrInfo.map(s =>
