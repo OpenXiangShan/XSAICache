@@ -53,12 +53,24 @@ class RXSNP(
     *    the snooped block is still in RefillBuffer rather than DS.
     * 4. After MSHR sends out WriteBackFull/Evict and write refilled data into DS, snoop should be **nested**, still
     *    because snoop has higher priority than request.
-    * 5. Before MSHR completes Probe to L1 for alias replacing, snoop should be **blocked*.
+    * 5. According to the TileLink Specification 1.8.1 (p. 69, Probe):
+    *
+    *    > Once the Probe is issued, the slave should not issue further Probes on that block until it receives a ProbeAck.
+    *
+    *    When issuing a Probe to upstream clients, CoupledL2 acts as the TileLink slave and should not issue
+    *    another Probe to the same client for the same block before receiving the ProbeAck.
+    *
+    *    Therefore, snoop should be **blocked** if both of the following conditions hold:
+    *      - The MSHR is still waiting for the ProbeAck of its rProbe.
+    *      - The incoming snoop would trigger a pProbe to the same client for the same block.
+    *
+    *    However, to reduce hardware complexity, we intentionally omit the second check and conservatively block all
+    *    snoops to the same block until the MSHR receives the ProbeAck of its rProbe.
     */
   val reqBlockSnpMask = VecInit(io.msInfo.map(s =>
       s.valid && s.bits.set === task.set && s.bits.reqTag === task.tag && (
       s.bits.w_grantfirst || // See [2], [3] above with 's.bits.blockRefill'
-      s.bits.aliasTask.getOrElse(false.B) && !s.bits.w_rprobeacklast // See [5] above
+      !s.bits.w_rprobeacklast // See [5] above
     ) && (s.bits.blockRefill || s.bits.w_releaseack) && !s.bits.willFree
   )).asUInt
   val reqBlockSnp = reqBlockSnpMask.orR
