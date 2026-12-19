@@ -101,4 +101,4 @@ reformat:
 checkformat:
 	mill -i __.checkFormat
 
-.PHONY: init bsp checkformat clean compile-coupledl2 compile-openllc idea reformat 
+.PHONY: init bsp checkformat clean compile-coupledl2 compile-openllc idea reformat

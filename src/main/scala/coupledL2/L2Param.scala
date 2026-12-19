@@ -29,6 +29,7 @@ import xscache.common.{AliasKey, CacheParameters, IsHitKey, PrefetchKey, BankBit
 
 case object EnableL2ClockGate extends Field[Boolean](true)
 case object EnableMatrix extends Field[Boolean](false)
+case object EnableWeightReadOnce extends Field[Boolean](false)
 case object EnableL2DecoupledDownstreamCHI extends Field[Boolean](false)
 
 // L1 Cache Params, used for TestTop generation
@@ -74,6 +75,9 @@ case class AmeChannelField() extends BundleField[UInt](AmeChannelKey, Output(UIn
 
 case object AmeIndexKey extends ControlKey[UInt](name = "AmeIndex")
 case class AmeIndexField() extends BundleField[UInt](AmeIndexKey, Output(UInt(64.W)), _ := 0.U(64.W))
+
+case object MatrixReadOnceKey extends ControlKey[Bool](name = "MatrixReadOnce")
+case class MatrixReadOnceField() extends BundleField[Bool](MatrixReadOnceKey, Output(Bool()), _ := false.B)
 
 //memblock pass pc of load_miss to l2
 case object PCKey extends ControlKey[UInt]("pc")
@@ -158,8 +162,12 @@ case class L2Param(
   // both EnablePrivateClint and PrivateClintRange are from soc parameters.
   PrivateClintRange: Option[AddressSet] = None
 ) {
-  def fullReqKey(enableMatrix: Boolean): Seq[BundleKeyBase] = reqKey ++
-    (if (enableMatrix) Seq(MatrixKey, AmeChannelKey, AmeIndexKey, MatrixPrefetchTagKey) else Nil)
+  def fullReqKey(
+    enableMatrix: Boolean,
+    enableWeightReadOnce: Boolean = false
+  ): Seq[BundleKeyBase] = reqKey ++
+    (if (enableMatrix) Seq(MatrixKey, AmeChannelKey, AmeIndexKey, MatrixPrefetchTagKey) else Nil) ++
+    (if (enableMatrix && enableWeightReadOnce) Seq(MatrixReadOnceKey) else Nil)
   def toCacheParams: CacheParameters = CacheParameters(
     name = name,
     sets = sets,

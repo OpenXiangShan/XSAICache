@@ -21,7 +21,7 @@ import chisel3._
 import chisel3.util._
 import utility._
 import org.chipsalliance.cde.config.Parameters
-import xscache.chi.{CHIREQ, SAM}
+import xscache.chi.{CHIREQ, SAM, HasCHIOpcodes}
 
 class TXBlockBundle(implicit p: Parameters) extends CoupledL2Bundle {
   // val blockSinkBReqEntrance = Bool()
@@ -30,7 +30,7 @@ class TXBlockBundle(implicit p: Parameters) extends CoupledL2Bundle {
   def apply() = 0.U.asTypeOf(this)
 }
 
-class TXREQ(implicit p: Parameters) extends CoupledL2Module {
+class TXREQ(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   val io = IO(new Bundle() {
     val pipeReq = Flipped(DecoupledIO(new CHIREQ()))
     val mshrReq = Flipped(DecoupledIO(new CHIREQ()))
@@ -80,4 +80,7 @@ class TXREQ(implicit p: Parameters) extends CoupledL2Module {
   io.out.bits.tgtID := SAM(sam).lookup(io.out.bits.addr)
   io.out.bits.size := log2Ceil(blockBytes).U(SIZE_WIDTH.W) // TODO
   io.out.bits.addr := restoreAddressUInt(queue.io.deq.bits.addr, io.sliceId)
+  if (enableWeightReadOnce) {
+    XSPerfAccumulate("txreq_readonce", io.out.fire && io.out.bits.opcode === ReadOnce)
+  }
 }
