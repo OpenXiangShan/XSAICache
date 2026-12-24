@@ -527,11 +527,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     // CMO
     when (cmo_cbo) {
       mp_release.useProbeData := true.B
-      mp_release.readProbeDataDown := ParallelPriorityMux(Seq(
-        req_cboClean  -> true.B,
-        req_cboFlush  -> isWriteBackFull,
-        req_cboInval  -> false.B
-      ))
+      mp_release.readProbeDataDown := req_cboClean && probeDirty
       mp_release.param := ParallelPriorityMux(Seq(
         req_cboClean  -> TtoB,
         req_cboFlush  -> Mux(isT(meta.state), TtoN, BtoN),
@@ -549,7 +545,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
         Mux(meta.state === TRUNK, TIP, meta.state),
         INVALID)
       mp_release.metaWen := true.B
-      mp_release.dsWen := probeDirty
+      mp_release.dsWen := req_cboClean && probeDirty
       mp_release.replTask := false.B
       mp_release.chiOpcode.get := ParallelPriorityMux(Seq(
         req_cboClean  -> WriteCleanFull,
